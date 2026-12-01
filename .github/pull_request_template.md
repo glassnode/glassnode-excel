@@ -13,4 +13,7 @@
 
 ## Also
 
-<!-- Anything else: downstream impact, release or deploy steps, follow-ups. Delete if empty. -->
+<!-- Anything else: downstream impact, release or deploy steps, follow-ups. Delete if empty.
+     Adds a host, changes what is sent, or reads workbook content? It needs 15 days'
+     notice: link the Upcoming changelog entry (CONTRIBUTING.md -> Changes that need
+     advance notice). -->

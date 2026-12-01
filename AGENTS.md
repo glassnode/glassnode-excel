@@ -13,6 +13,10 @@ owner approves and merges it.
   what users get adds its line to the changelog's next version.
 - No tag, no deploy: the CDN serves only a build of a `v<version>` tag on `main`, built
   from a clean checkout of that tag (CONTRIBUTING.md → Releasing).
+- 15 days' notice: a change that adds a host the add-in connects to, changes what it sends,
+  or makes it read workbook content or ask for wider permissions needs an **Upcoming**
+  changelog entry merged at least 15 days before the deploy (CONTRIBUTING.md → Changes
+  that need advance notice). Flag such a change in the PR's **Also** section.
 
 ## Don't
 

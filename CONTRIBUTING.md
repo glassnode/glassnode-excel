@@ -5,6 +5,7 @@
 - [Build and test](#build-and-test)
 - [Commit messages](#commit-messages)
 - [Making a change](#making-a-change)
+- [Changes that need advance notice](#changes-that-need-advance-notice)
 - [Releasing](#releasing)
 
 Running the add-in locally in Excel (dev server, sideloading, debugging) is in
@@ -50,11 +51,42 @@ Several PRs can go into one release: each adds its line to the changelog's next 
 and the release PR sets the version and the date. On a Dependabot runtime PR, push steps 2
 and 3 onto it before merging.
 
+## Changes that need advance notice
+
+Customers review what the add-in connects to and what it sends before they allow it. Today
+it connects to:
+
+- `api.glassnode.com`, for data;
+- `cdn-msoffice.glassnode.com`, for its own files;
+- `appsforoffice.microsoft.com`, for Microsoft's Office.js library;
+- `res-1.cdn.office.net`, for Microsoft's Fabric stylesheet in the task pane.
+
+Links the user can click (`studio.glassnode.com`, `glassnode.com`) aren't connections.
+
+It sends Glassnode only the API key (in the `X-Api-Key` header) and the arguments of its
+formulas, and it doesn't read workbook content.
+
+A release that changes any of this needs **at least 15 days' notice** to customers:
+
+- it adds a host the add-in connects to (in the code, `<AppDomains>` in `manifest.xml`, or
+  a new script or font source);
+- it changes what data the add-in sends, or where it sends it;
+- it makes the add-in read workbook content, or asks for wider permissions in
+  `manifest.xml`.
+
+The notice is an **Upcoming** entry at the top of [CHANGELOG.md](CHANGELOG.md), merged to
+`main` at least 15 days before the release is deployed. It says what changes, why, and the
+earliest deploy date. A PR with such a change says so in its **Also** section and links
+that entry. Removing a host or narrowing what is sent or read needs no notice.
+
 ## Releasing
 
 No tag, no deploy: the CDN serves only a build of a `v<version>` tag on `main`.
 
-1. Merge the release PR (version and dated changelog heading).
+0. If the release has a change that needs advance notice (see above), check that its
+   **Upcoming** changelog entry was merged at least 15 days ago. If not, wait.
+1. Merge the release PR (version and dated changelog heading). It turns the **Upcoming**
+   entry, if any, into the release's section.
 2. A code owner with the Maintain or Admin role tags the squash commit on `main` and pushes
    the tag. `v*` tags can't be moved or deleted afterwards, so a fix ships as a new version.
    ```bash

@@ -4,6 +4,9 @@ All notable changes to the Glassnode Excel add-in. The version is the one the ta
 shows (`src/version.ts`). Each release is tagged `v<version>` on `main`, and the CDN
 serves the build of that tag. Security fixes are listed under **Security**.
 
+A change to the hosts the add-in connects to, the data it sends, or what it reads from the
+workbook is announced here as an **Upcoming** entry at least 15 days before it is deployed.
+
 ## 0.2.0 (2026-11-27)
 
 ### Security
