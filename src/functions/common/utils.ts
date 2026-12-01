@@ -1,9 +1,19 @@
 /* global OfficeRuntime */
 
-import {GlassnodeApiError, GlassnodeError, GlassnodeNetworkError, GlassnodeValidationError} from 'glassnode-api';
+import {GlassnodeApiError, GlassnodeError, GlassnodeInputError, GlassnodeNetworkError, GlassnodeValidationError} from 'glassnode-api';
 
 export const API_KEY_MISSING_ERROR = 'Error: API key not configured. Please set your API key in the task pane.';
 export const API_KEY_STORAGE_ERROR = 'Error: could not read the API key from storage. Please try again.';
+export const API_KEY_CHANGED_ERROR = 'Error: the API key changed while loading. Recalculate to load the data again.';
+export const INVALID_RESPONSE_ERROR = 'Error: Invalid response format';
+
+/** The API answered, but not with the data shape the add-in expects. */
+export class InvalidResponseError extends Error {
+  constructor() {
+    super('Invalid response format');
+    this.name = 'InvalidResponseError';
+  }
+}
 
 /**
  * Get the API key from OfficeRuntime.storage.
@@ -19,6 +29,11 @@ export async function getApiKey(): Promise<string | null> {
  * failed request (`cause`), and with it the X-Api-Key header.
  */
 export function describeError(error: unknown): Record<string, unknown> {
+  // An input error's message quotes the rejected value, which may be something the user didn't
+  // mean to share: log only which argument it was.
+  if (error instanceof GlassnodeInputError) {
+    return {name: error.name, argument: error.argument};
+  }
   if (error instanceof GlassnodeError) {
     return {name: error.name, status: error instanceof GlassnodeApiError ? error.status : undefined, message: error.message};
   }
@@ -35,8 +50,16 @@ export function errorMessage(error: unknown, notFoundIsMetric = true): string {
   if (error instanceof GlassnodeNetworkError) {
     return 'Error: HTTP error! status: unknown';
   }
-  if (error instanceof GlassnodeValidationError) {
-    return 'Error: Invalid response format';
+  if (error instanceof GlassnodeValidationError || error instanceof InvalidResponseError) {
+    return INVALID_RESPONSE_ERROR;
+  }
+  if (error instanceof GlassnodeInputError) {
+    // Never echo the rejected value into the cell
+    return 'Error: invalid parameter for the Glassnode API';
+  }
+  // By name: the class lives in api.ts, which imports this module
+  if (error instanceof Error && error.name === 'ApiKeyChangedError') {
+    return API_KEY_CHANGED_ERROR;
   }
   return 'Error: ' + (error instanceof Error ? error.message : 'Unknown error');
 }

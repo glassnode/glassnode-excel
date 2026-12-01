@@ -455,7 +455,7 @@ describe('METRIC function', () => {
 
       const result = await METRIC('BTC', '/xx', '2010-07-17', '2010-07-19');
 
-      expect(result).toEqual([['Error: Invalid response format - Metric not supported']]);
+      expect(result).toEqual([['Error: Invalid response format']]);
     });
 
     it('should be able to return breakdown responses', async () => {

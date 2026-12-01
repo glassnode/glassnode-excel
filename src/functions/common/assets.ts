@@ -1,7 +1,7 @@
 /* global console */
 
-import {API_KEY_MISSING_ERROR, API_KEY_STORAGE_ERROR, describeError, errorMessage, getApiKey} from './utils';
-import {cached, cachePrefixFor, getClient} from './api';
+import {API_KEY_CHANGED_ERROR, API_KEY_MISSING_ERROR, API_KEY_STORAGE_ERROR, describeError, errorMessage, getApiKey} from './utils';
+import {cached, cachePrefixFor, forgetApiKey, getClient, isCurrentPrefix} from './api';
 
 export async function ASSETS(limit: number = null): Promise<string[][]> {
   if (limit !== null && limit !== undefined && !(Number.isInteger(limit) && limit >= 0)) {
@@ -17,11 +17,16 @@ export async function ASSETS(limit: number = null): Promise<string[][]> {
       return [[API_KEY_STORAGE_ERROR]];
     }
     if (!apiKey) {
+      forgetApiKey();
       return [[API_KEY_MISSING_ERROR]];
     }
 
-    const cacheId = (await cachePrefixFor(apiKey)) + 'assets_cache';
-    const assets = await cached(cacheId, 60 * 60 * 1000 /* 1 hour */, () => getClient(apiKey).getAssetMetadata());
+    const prefix = cachePrefixFor(apiKey);
+    const assets = await cached(prefix + 'assets_cache', 60 * 60 * 1000 /* 1 hour */, () => getClient(apiKey).getAssetMetadata());
+    // The key was changed or removed while loading: don't show the old key's data
+    if (!isCurrentPrefix(prefix)) {
+      return [[API_KEY_CHANGED_ERROR]];
+    }
 
     // Extract IDs and limit the results
     const assetIds = assets

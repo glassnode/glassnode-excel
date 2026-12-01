@@ -16,8 +16,18 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
 - Responses are cached in memory for 3 minutes (metrics) and 1 hour (assets); a failed
   request is never cached. The asset list is checked against the API's full asset shape, so
   a malformed list shows "Error: Invalid response format".
-- `f=` other than `json` (e.g. `f=csv`) shows an input error instead of being sent. The add-in
-  only reads JSON, so a CSV response already showed "No data available".
+- `f=` other than `json` (e.g. `f=csv`) shows "Error: f must be json" instead of being sent.
+  The add-in only reads JSON, so a CSV response already showed "No data available".
+- A metric response that isn't valid JSON or isn't a list of data points shows "Error:
+  Invalid response format" (before: "No data available", or "Invalid response format -
+  Metric not supported"). Such a response is never cached.
+- Each request attempt times out after 30 seconds where Excel's runtime supports cancelling
+  requests (AbortController), so a stalled request can't hold up the other formulas. Without
+  it, requests have no time limit, as before.
+- A changed or removed API key drops cached responses the next time a formula runs. A formula
+  still waiting or loading at that moment shows "the API key changed while loading" instead
+  of its data; one that had already finished keeps its result.
+- At most 500 responses are kept in memory.
 
 ### Security
 
