@@ -101,7 +101,10 @@ No tag, no deploy: the CDN serves only a build of a `v<version>` tag on `main`.
    cat dist/version.json   # the tag, and "dirty": false
    ```
 4. Test that build in Excel (web and Windows) by sideloading it.
-5. A Glassnode maintainer deploys `dist` to the CDN with `deploy.sh`. The CDN caches for up
+5. A Glassnode maintainer deploys `dist` to the CDN with
+   `CDN_BUCKET_PATH="gs://<bucket>/msexcel" ./deploy.sh`. The bucket path isn't in the
+   repo; maintainers have it. The script refuses a build that isn't a clean tag build
+   (`dist/version.json`). The CDN caches for up
    to an hour. Afterwards `https://cdn-msoffice.glassnode.com/msexcel/version.json` shows
    the tag.
 6. Create the GitHub Release for the tag, with the `CHANGELOG.md` section as its notes.
