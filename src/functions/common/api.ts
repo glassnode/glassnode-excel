@@ -73,8 +73,8 @@ async function timedFetch(input: string | URL | Request, init?: RequestInit): Pr
 
 /**
  * The client has no option for a `source` parameter, so it goes in here: every request URL gets
- * `source=excel-add-in` appended. Only the URL and the abort signal change: the X-Api-Key header
- * and redirect mode go to fetch as the client built them, and the key never enters the URL.
+ * `source=excel-add-in` appended. Only the URL and the abort signal change: any headers and
+ * redirect mode go to fetch as the client built them (with the key in the query, it sets none).
  * `fetch` is looked up on each call so a replaced global fetch is picked up.
  */
 export function fetchWithSource(url: string | URL | Request, init?: RequestInit): Promise<Response> {
@@ -89,12 +89,18 @@ export function fetchWithSource(url: string | URL | Request, init?: RequestInit)
 let client: GlassnodeAPI | null = null;
 let clientKey: string | null = null;
 
-/** The client for this API key. The key goes in the X-Api-Key header, never in the URL. */
+/**
+ * The client for this API key. The key goes in the `api_key` query parameter, not the X-Api-Key
+ * header: on Windows desktop, Excel runs custom functions in a JavaScript-only runtime that
+ * supports only simple CORS requests, and a custom header makes the request fail there with no
+ * status. So the request must carry no headers at all. The client masks the key in its logs and
+ * error messages.
+ */
 export function getClient(apiKey: string): GlassnodeAPI {
   if (client === null || clientKey !== apiKey) {
     client = new GlassnodeAPI({
       apiKey,
-      apiKeyLocation: 'header',
+      apiKeyLocation: 'query',
       // Must be absolute: the dev proxy path is resolved against the page origin
       apiUrl: getApiUrl(),
       fetch: fetchWithSource,

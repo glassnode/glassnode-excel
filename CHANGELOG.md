@@ -33,8 +33,13 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
 
 - Runtime dependencies cut from axios, axios-cache-interceptor and their dependencies to the
   `glassnode-api` client (Glassnode's own, published with npm provenance) and zod. The client
-  masks the key in its errors and doesn't follow redirects, so the key isn't sent to another
-  host.
+  masks the key in its errors and logs.
+- The API key is sent as the `api_key` query parameter again, as in 0.1.2, instead of the
+  `X-Api-Key` header that 0.2.0 introduced. On Windows desktop, Excel runs custom functions in
+  a runtime that allows only simple CORS requests, so with the header every formula failed
+  with "HTTP error! status: unknown" (0.2.0 was rolled back to 0.1.2). Requests to the API now
+  carry no headers at all. The key still goes only to `api.glassnode.com` over HTTPS and is
+  never logged.
 
 ## 0.2.0 (2026-11-27)
 

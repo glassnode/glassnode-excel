@@ -15,7 +15,7 @@ import {
 
 import {dateToUnixSeconds, unixSecondsToYyyyMmDd} from './dateUtils';
 
-// Parameters a formula may not set: the key only ever travels in the X-Api-Key header, and
+// Parameters a formula may not set: the client adds api_key from the saved key, and
 // a, s, u and source come from METRIC's own arguments. i (resolution) stays settable.
 const RESERVED_PARAMS = new Set(['api_key', 'a', 's', 'u', 'source', 'metric']);
 const METRIC_SEGMENT = /^[A-Za-z0-9_-]+$/;

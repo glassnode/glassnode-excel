@@ -45,15 +45,14 @@ describe('METRIC function', () => {
     );
   });
 
-  it('should send the API key in the X-Api-Key header, not in the URL', async () => {
+  it('should send the API key as the api_key query parameter, with no headers', async () => {
     mock.onGet('/api/glassnode/v1/metrics/addresses/active_count').reply(200, [{t: 1640995200, v: 1}]);
 
     await METRIC('BTC', '/addresses/active_count', '44562');
 
     const request = mock.history.get[0];
-    expect(request.headers['X-Api-Key']).toBe('test-api-key');
-    expect(request.params).not.toHaveProperty('api_key');
-    expect(request.fullUrl).not.toContain('test-api-key');
+    expect(request.params.api_key).toBe('test-api-key');
+    expect(request.init?.headers).toBeUndefined();
   });
 
   it('should return table format for date range', async () => {
@@ -616,7 +615,7 @@ describe('METRIC function', () => {
       await METRIC('BTC', '/addresses/active_count', '44562');
 
       expect(mock.history.get).toHaveLength(2);
-      expect(mock.history.get[1].headers['X-Api-Key']).toBe('second-key');
+      expect(mock.history.get[1].params.api_key).toBe('second-key');
     });
 
     it('caches a formula parameter named key like any other parameter', async () => {

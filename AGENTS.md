@@ -23,6 +23,9 @@ owner approves and merges it.
 - Run `deploy.sh` or write to the CDN bucket: a human deploys.
 - Change `<Version>`, `<AppDomains>`, the hosts or the permissions in `manifest.xml`
   without a discussion first.
-- Put the API key anywhere but the `X-Api-Key` header: not in a URL, a log line, an error
-  message or the task pane.
+- Put the API key anywhere but the `api_key` query parameter of requests to the API: not in
+  a log line, an error message or the task pane, and never log a request URL.
+- Add a header to API requests, `X-Api-Key` included: on Windows desktop, custom functions
+  run in a runtime that allows only simple CORS requests, and the request fails with no
+  status. Excel on the web doesn't show this; test on Windows.
 - Add a runtime dependency (it ships to every user) without a discussion first.

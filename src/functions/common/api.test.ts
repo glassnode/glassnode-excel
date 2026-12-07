@@ -39,7 +39,7 @@ describe('client requests', () => {
     mock.restore();
   });
 
-  it('adds source=excel-add-in to the URL and keeps the key in the X-Api-Key header only', async () => {
+  it('adds source=excel-add-in and the api_key query parameter, and sends no headers', async () => {
     mock.onGet(path).reply(200, [{t: 1640995200, v: 1}]);
 
     await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'), null, 'e=binance');
@@ -47,11 +47,32 @@ describe('client requests', () => {
     const request = mock.history.get[0];
     expect(request.params.source).toBe('excel-add-in');
     expect(request.params.e).toBe('binance');
-    expect(request.headers['X-Api-Key']).toBe('secret-key-123');
-    expect(request.fullUrl).not.toContain('secret-key-123');
-    expect(request.fullUrl).not.toContain('api_key');
-    // Redirects are not followed, so the key header cannot be forwarded elsewhere
-    expect(request.init?.redirect).toBe('manual');
+    expect(request.params.api_key).toBe('secret-key-123');
+    // Windows desktop runs custom functions in a runtime that allows only simple CORS requests:
+    // any header, X-Api-Key included, makes the request fail there with no status
+    expect(request.init?.headers).toBeUndefined();
+    expect(request.headers).toEqual({});
+  });
+
+  it.each([
+    ['an error body that echoes the request URL', () => mock.onGet(path).reply(400, {message: `bad request: ${path}?api_key=secret-key-123`})],
+    ['a network error', () => mock.onGet(path).networkError()],
+  ])('keeps the key out of the cell and the logs on %s', async (_name, setUp) => {
+    setUp();
+    const logged: unknown[] = [];
+    const spies = (['log', 'warn', 'error'] as const).map(level =>
+      jest.spyOn(console, level).mockImplementation((...args: unknown[]) => void logged.push(args)),
+    );
+    try {
+      const result = await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'));
+
+      expect(String(result[0][0])).toMatch(/^Error/);
+      expect(JSON.stringify(result)).not.toContain('secret-key-123');
+      expect(logged.length).toBeGreaterThan(0);
+      expect(JSON.stringify(logged)).not.toContain('secret-key-123');
+    } finally {
+      spies.forEach(spy => spy.mockRestore());
+    }
   });
 
   it('fetchWithSource passes headers and options through untouched', async () => {
@@ -303,8 +324,8 @@ describe('client requests', () => {
   it('does not send a queued request once the key has changed', async () => {
     const keysSent: string[] = [];
     const releases: Array<() => void> = [];
-    mock.fetch.mockImplementation((async (_url: string, init: RequestInit) => {
-      keysSent.push((init.headers as Record<string, string>)['X-Api-Key']);
+    mock.fetch.mockImplementation((async (url: string) => {
+      keysSent.push(new URL(url, 'http://localhost').searchParams.get('api_key') ?? '');
       await new Promise<void>(resolve => releases.push(resolve));
       return {ok: true, status: 200, statusText: 'OK', headers: {get: () => null}, text: async () => '[{"t":1640995200,"v":7}]'};
     }) as any);

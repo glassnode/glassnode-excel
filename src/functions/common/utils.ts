@@ -26,7 +26,7 @@ export async function getApiKey(): Promise<string | null> {
 
 /**
  * A loggable summary of an error. Never log a whole error object: a client error can carry the
- * failed request (`cause`), and with it the X-Api-Key header.
+ * failed request (`cause`), and with it the URL that carries the API key.
  */
 export function describeError(error: unknown): Record<string, unknown> {
   // An input error's message quotes the rejected value, which may be something the user didn't
