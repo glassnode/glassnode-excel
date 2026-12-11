@@ -1,13 +1,13 @@
 // Use the public wrapper which handles Excel serial / string date parsing
 import {METRIC} from '../functions';
-import {apiClient} from './api';
-import MockAdapter from 'axios-mock-adapter';
+import {clientSettings, resetApi} from './api';
+import {mockFetch} from './testFetch';
 
 // Import the entire module for spying
 import * as utilsModule from './utils';
 
 describe('METRIC function', () => {
-  let mock: MockAdapter;
+  let mock: ReturnType<typeof mockFetch>;
 
   beforeEach(() => {
     // Clear localStorage before each test
@@ -15,12 +15,12 @@ describe('METRIC function', () => {
       localStorage.clear();
     }
 
-    // Create MockAdapter for the cached axios instance
-    mock = new MockAdapter(apiClient);
+    // Retried failures (429, 5xx, network errors) should not slow the tests
+    clientSettings.retryDelay = 1;
+    mock = mockFetch();
     (global as any).OfficeRuntime.storage.getItem.mockReturnValue('test-api-key');
 
-    // Clear the cache storage before each test
-    (apiClient as any).storage?.clear?.();
+    resetApi();
   });
 
   afterEach(() => {
@@ -45,15 +45,14 @@ describe('METRIC function', () => {
     );
   });
 
-  it('should send the API key in the X-Api-Key header, not in the URL', async () => {
+  it('should send the API key as the api_key query parameter, with no headers', async () => {
     mock.onGet('/api/glassnode/v1/metrics/addresses/active_count').reply(200, [{t: 1640995200, v: 1}]);
 
     await METRIC('BTC', '/addresses/active_count', '44562');
 
     const request = mock.history.get[0];
-    expect(request.headers['X-Api-Key']).toBe('test-api-key');
-    expect(request.params).not.toHaveProperty('api_key');
-    expect(apiClient.getUri(request)).not.toContain('test-api-key');
+    expect(request.params.api_key).toBe('test-api-key');
+    expect(request.init?.headers).toBeUndefined();
   });
 
   it('should return table format for date range', async () => {
@@ -418,7 +417,8 @@ describe('METRIC function', () => {
       const result = await METRIC('BTC', '/addresses/active_count', '44562');
 
       expect(result).toEqual([['Error: 429 rate limit exceeded - too many requests to the Glassnode API']]);
-      expect(mock.history.get).toHaveLength(1);
+      // The client retries a 429 twice
+      expect(mock.history.get).toHaveLength(3);
     });
   });
 
@@ -454,7 +454,7 @@ describe('METRIC function', () => {
 
       const result = await METRIC('BTC', '/xx', '2010-07-17', '2010-07-19');
 
-      expect(result).toEqual([['Error: Invalid response format - Metric not supported']]);
+      expect(result).toEqual([['Error: Invalid response format']]);
     });
 
     it('should be able to return breakdown responses', async () => {
@@ -615,7 +615,7 @@ describe('METRIC function', () => {
       await METRIC('BTC', '/addresses/active_count', '44562');
 
       expect(mock.history.get).toHaveLength(2);
-      expect(mock.history.get[1].headers['X-Api-Key']).toBe('second-key');
+      expect(mock.history.get[1].params.api_key).toBe('second-key');
     });
 
     it('caches a formula parameter named key like any other parameter', async () => {
@@ -646,13 +646,17 @@ describe('METRIC function', () => {
       expect(again).toEqual([['new']]);
     });
 
-    it('reports a storage failure instead of "not configured"', async () => {
-      getItem().mockRejectedValue(new Error('storage unavailable'));
+    it('reports a storage failure instead of "not configured", without logging the key', async () => {
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      getItem().mockRejectedValue(new Error('storage unavailable: test-api-key'));
 
       const result = await METRIC('BTC', '/addresses/active_count', '44562');
 
       expect(result[0][0]).toBe(utilsModule.API_KEY_STORAGE_ERROR);
       expect(mock.history.get).toHaveLength(0);
+      expect(errorSpy).toHaveBeenCalled();
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('test-api-key');
+      errorSpy.mockRestore();
     });
 
     it('does not log the API key when a request fails', async () => {

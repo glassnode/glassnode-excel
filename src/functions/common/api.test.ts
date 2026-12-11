@@ -1,22 +1,415 @@
-import {cachePrefixFor} from './api';
+import {cached, cachePrefixFor, clientSettings, fetchWithSource, resetApi} from './api';
+import {METRIC as METRIC_IMPL} from './metrics';
+import {mockFetch} from './testFetch';
 
 describe('cachePrefixFor', () => {
   it('keeps the prefix while the key stays the same', async () => {
-    const first = await cachePrefixFor('key-a');
-    expect(await cachePrefixFor('key-a')).toBe(first);
+    const first = cachePrefixFor('key-a');
+    expect(cachePrefixFor('key-a')).toBe(first);
   });
 
   it('gives a new prefix when the key changes', async () => {
-    const a = await cachePrefixFor('key-a');
-    const b = await cachePrefixFor('key-b');
+    const a = cachePrefixFor('key-a');
+    const b = cachePrefixFor('key-b');
     expect(b).not.toBe(a);
   });
 
   it('never gives overlapping calls with different keys the same prefix', async () => {
-    await cachePrefixFor('key-a');
+    cachePrefixFor('key-a');
 
-    const [b, a] = await Promise.all([cachePrefixFor('key-b'), cachePrefixFor('key-a')]);
+    const b = cachePrefixFor('key-b');
+    const a = cachePrefixFor('key-a');
 
     expect(a).not.toBe(b);
+  });
+});
+
+describe('client requests', () => {
+  const path = '/api/glassnode/v1/metrics/addresses/active_count';
+  let mock: ReturnType<typeof mockFetch>;
+
+  beforeEach(() => {
+    clientSettings.retryDelay = 1;
+    mock = mockFetch();
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue('secret-key-123');
+    resetApi();
+  });
+
+  afterEach(() => {
+    mock.restore();
+  });
+
+  it('adds source=excel-add-in and the api_key query parameter, and sends no headers', async () => {
+    mock.onGet(path).reply(200, [{t: 1640995200, v: 1}]);
+
+    await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'), null, 'e=binance');
+
+    const request = mock.history.get[0];
+    expect(request.params.source).toBe('excel-add-in');
+    expect(request.params.e).toBe('binance');
+    expect(request.params.api_key).toBe('secret-key-123');
+    // Windows desktop runs custom functions in a runtime that allows only simple CORS requests:
+    // any header, X-Api-Key included, makes the request fail there with no status
+    expect(request.init?.headers).toBeUndefined();
+    expect(request.headers).toEqual({});
+  });
+
+  describe('keeps the key out of cells and logs', () => {
+    const SECRET = 'secret-key-123';
+    let logged: unknown[][];
+    let spies: jest.SpyInstance[];
+
+    beforeEach(() => {
+      logged = [];
+      spies = (['log', 'warn', 'error'] as const).map(level => jest.spyOn(console, level).mockImplementation((...args: unknown[]) => void logged.push(args)));
+    });
+    afterEach(() => spies.forEach(spy => spy.mockRestore()));
+
+    /** Every string reachable from the logged arguments, error messages and causes included. */
+    function loggedText(): string {
+      const seen = new Set<unknown>();
+      const walk = (value: unknown): string => {
+        if (value === null || typeof value !== 'object') return String(value);
+        if (seen.has(value)) return '';
+        seen.add(value);
+        const parts = Object.getOwnPropertyNames(value).map(key => walk((value as Record<string, unknown>)[key]));
+        return parts.join(' ');
+      };
+      return logged.map(walk).join('\n');
+    }
+
+    it('on a network error whose message quotes the request URL', async () => {
+      mock.fetch.mockImplementation((async (url: string) => {
+        throw new TypeError(`Failed to fetch ${url}`);
+      }) as any);
+
+      const result = await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'));
+
+      expect(mock.fetch.mock.calls[0][0]).toContain(SECRET);
+      expect(String(result[0][0])).toMatch(/^Error/);
+      expect(JSON.stringify(result)).not.toContain(SECRET);
+      expect(logged.length).toBeGreaterThan(0);
+      expect(loggedText()).not.toContain(SECRET);
+    });
+
+    it('on an error body that echoes the request URL (body read without AbortController)', async () => {
+      const original = global.AbortController;
+      // Without AbortController, timedFetch hands the response straight to the client, which reads the body
+      delete (global as any).AbortController;
+      try {
+        mock.onGet(path).reply(400, {message: `bad request: ${path}?api_key=${SECRET}`});
+
+        const result = await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'));
+
+        expect(result).toEqual([['Error: HTTP error! status: 400']]);
+        // The client read the body: its detail is logged, with the key masked
+        expect(loggedText()).toContain('bad request');
+        expect(loggedText()).not.toContain(SECRET);
+      } finally {
+        global.AbortController = original;
+      }
+    });
+  });
+
+  it('fetchWithSource passes headers and options through untouched', async () => {
+    mock.onGet(path).reply(200, []);
+    const init = {headers: {'X-Api-Key': 'k'}, redirect: 'manual' as const};
+
+    await fetchWithSource('https://example.test' + path + '?a=BTC', init);
+    await fetchWithSource('https://example.test' + path + '?', init);
+
+    const [url, passed] = mock.fetch.mock.calls[0];
+    expect(url).toBe('https://example.test' + path + '?a=BTC&source=excel-add-in');
+    // Same headers and redirect mode; only a timeout signal is added
+    expect(passed.headers).toBe(init.headers);
+    expect(passed.redirect).toBe('manual');
+    expect(passed.signal).toBeDefined();
+    expect(mock.fetch.mock.calls[1][0]).toBe('https://example.test' + path + '?source=excel-add-in');
+  });
+
+  it('blocks "." and ".." in the metric path before any request', async () => {
+    for (const metric of ['/addresses/../x', '/addresses/./x', '/addresses/active.count']) {
+      expect(await METRIC_IMPL('BTC', metric, new Date('2022-01-01T00:00:00Z'))).toEqual([
+        ['Error: Invalid path, make sure to use API endpoint notation like /addresses/active_count'],
+      ]);
+    }
+    expect(mock.fetch).not.toHaveBeenCalled();
+  });
+
+  it('reports a rejected parameter such as f=xml as an error, without a request', async () => {
+    const result = await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'), null, 'f=xml');
+
+    expect(result).toEqual([['Error: f must be json; the add-in only reads JSON']]);
+    expect(mock.fetch).not.toHaveBeenCalled();
+  });
+
+  it('maps a network failure to the unknown-status error', async () => {
+    mock.onGet(path).networkError();
+
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'))).toEqual([['Error: HTTP error! status: unknown']]);
+  });
+
+  it('keeps a failed request out of the cache and shares one request between identical calls', async () => {
+    mock.onGet(path).replyOnce(async () => [500]);
+    mock.onGet(path).replyOnce(async () => [500]);
+    mock.onGet(path).replyOnce(async () => [500]);
+    mock.onGet(path).reply(200, [{t: 1640995200, v: 7}]);
+    const start = new Date('2022-01-01T00:00:00Z');
+
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', start)).toEqual([['Error: HTTP error! status: 500']]);
+    const [a, b] = await Promise.all([METRIC_IMPL('BTC', '/addresses/active_count', start), METRIC_IMPL('BTC', '/addresses/active_count', start)]);
+
+    expect(a).toEqual([[7]]);
+    expect(b).toEqual([[7]]);
+    expect(mock.history.get).toHaveLength(4);
+  });
+
+  it('never runs more than 6 requests at once', async () => {
+    let active = 0;
+    let peak = 0;
+    let started = 0;
+    const releases: Array<() => void> = [];
+    mock.fetch.mockImplementation((async () => {
+      active += 1;
+      started += 1;
+      peak = Math.max(peak, active);
+      await new Promise<void>(resolve => releases.push(resolve));
+      active -= 1;
+      return {ok: true, status: 200, statusText: 'OK', headers: {get: () => null}, json: async () => [{t: 1, v: 1}], text: async () => ''};
+    }) as any);
+
+    const calls = Array.from({length: 10}, (_, i) => METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'), null, `e=ex${i}`));
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(peak).toBe(6);
+
+    while (started < 10 || active > 0) {
+      releases.splice(0).forEach(release => release());
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const results = await Promise.all(calls);
+    expect(results).toHaveLength(10);
+    expect(peak).toBe(6);
+  });
+
+  // --- review fixes ---
+  const start = new Date('2022-01-01T00:00:00Z');
+  const storage = () => (global as any).OfficeRuntime.storage.getItem;
+  const okResponse = (body: () => Promise<unknown>) => ({
+    ok: true,
+    status: 200,
+    statusText: 'OK',
+    headers: {get: () => null},
+    json: body,
+    text: async () => '',
+  });
+
+  it('times out a stalled request, so it frees its slot and shows the network error', async () => {
+    const timeout = clientSettings.requestTimeout;
+    clientSettings.requestTimeout = 20;
+    try {
+      // Never answers; rejects only when its signal aborts
+      mock.fetch.mockImplementation(
+        ((_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)))) as any,
+      );
+      const calls = Array.from({length: 7}, (_, i) => METRIC_IMPL('BTC', '/addresses/active_count', start, null, `e=ex${i}`));
+
+      const results = await Promise.all(calls);
+
+      expect(results.every(r => r[0][0] === 'Error: HTTP error! status: unknown')).toBe(true);
+    } finally {
+      clientSettings.requestTimeout = timeout;
+    }
+  });
+
+  it('shows an invalid response, not "No data available", when the body is not JSON', async () => {
+    mock.fetch.mockImplementation((async () =>
+      okResponse(async () => {
+        throw new SyntaxError('Unexpected token < in JSON');
+      })) as any);
+
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', start)).toEqual([['Error: Invalid response format']]);
+  });
+
+  it('does not cache a malformed response', async () => {
+    mock.onGet(path).replyOnce(async () => [200, [null]]);
+    mock.onGet(path).reply(200, [{t: 1640995200, v: 7}]);
+
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', start)).toEqual([['Error: Invalid response format']]);
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', start)).toEqual([[7]]);
+  });
+
+  it('never echoes a rejected f value or a parameter without "=" into the cell or the log', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    mock.onGet(path).reply(200, [{t: 1640995200, v: 7}]);
+    try {
+      const cell = await METRIC_IMPL('BTC', '/addresses/active_count', start, null, 'f=SENTINEL-SECRET');
+      await METRIC_IMPL('BTC', '/addresses/active_count', start, null, 'SENTINEL-SECRET');
+      await METRIC_IMPL('BTC', '/addresses/active_count', start, null, 'SENTINEL-SECRET=');
+
+      expect(JSON.stringify(cell)).not.toContain('SENTINEL');
+      const logged = JSON.stringify([...warn.mock.calls, ...error.mock.calls, ...log.mock.calls]);
+      expect(logged).not.toContain('SENTINEL');
+    } finally {
+      warn.mockRestore();
+      error.mockRestore();
+      log.mockRestore();
+    }
+  });
+
+  it('treats the path with or without "/" and an explicit f=json as the same cached request', async () => {
+    mock.onGet(path).reply(200, [{t: 1640995200, v: 7}]);
+
+    await METRIC_IMPL('BTC', '/addresses/active_count', start);
+    await METRIC_IMPL('BTC', 'addresses/active_count', start);
+    await METRIC_IMPL('BTC', '/addresses/active_count', start, null, 'f=json');
+
+    expect(mock.history.get).toHaveLength(1);
+  });
+
+  it('drops the cache when the key is removed, even if the same key is saved again', async () => {
+    mock.onGet(path).reply(200, [{t: 1640995200, v: 7}]);
+
+    await METRIC_IMPL('BTC', '/addresses/active_count', start);
+    storage().mockReturnValue(null);
+    expect((await METRIC_IMPL('BTC', '/addresses/active_count', start))[0][0]).toMatch(/API key not configured/);
+    storage().mockReturnValue('secret-key-123');
+    await METRIC_IMPL('BTC', '/addresses/active_count', start);
+
+    expect(mock.history.get).toHaveLength(2);
+  });
+
+  it('does not show data from a key that was removed while the request ran', async () => {
+    let release: () => void = () => {};
+    mock.onGet(path).replyOnce(() => new Promise(resolve => (release = () => resolve([200, [{t: 1640995200, v: 7}]]))));
+
+    const pending = METRIC_IMPL('BTC', '/addresses/active_count', start);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    storage().mockReturnValue(null);
+    await METRIC_IMPL('BTC', '/addresses/active_count', start);
+    release();
+
+    expect(await pending).toEqual([['Error: the API key changed while loading. Recalculate to load the data again.']]);
+  });
+
+  it('keeps at most 500 finished responses', async () => {
+    const load = jest.fn(async () => 1);
+    for (let i = 0; i < 501; i++) {
+      await cached(`id-${i}`, 60_000, load);
+    }
+    await cached('id-0', 60_000, load);
+
+    // id-0 was the oldest and was dropped, so it loads again
+    expect(load).toHaveBeenCalledTimes(502);
+  });
+
+  it('retries a request whose body stalls after the headers, and shows the network error', async () => {
+    const timeout = clientSettings.requestTimeout;
+    clientSettings.requestTimeout = 20;
+    try {
+      mock.fetch.mockImplementation((async () => ({
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        headers: {get: () => null},
+        text: () => new Promise(() => {}),
+      })) as any);
+
+      expect(await METRIC_IMPL('BTC', '/addresses/active_count', start)).toEqual([['Error: HTTP error! status: unknown']]);
+      // First attempt and two retries
+      expect(mock.fetch).toHaveBeenCalledTimes(3);
+    } finally {
+      clientSettings.requestTimeout = timeout;
+    }
+  });
+
+  it('does not cache rows of mixed shape or with an impossible timestamp', async () => {
+    mock.onGet(path).replyOnce(async () => [
+      200,
+      [
+        {t: 1640995200, v: 1},
+        {t: 1641081600, o: {a: 1}},
+      ],
+    ]);
+    mock.onGet(path).replyOnce(async () => [200, [{t: 1e20, v: 1}]]);
+    mock.onGet(path).reply(200, [{t: 1640995200, v: 7}]);
+    const end = new Date('2022-01-03T00:00:00Z');
+
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', start, end)).toEqual([['Error: Invalid response format']]);
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', start, end)).toEqual([['Error: Invalid response format']]);
+    expect(await METRIC_IMPL('BTC', '/addresses/active_count', start)).toEqual([[7]]);
+  });
+
+  it('keeps at most 500 responses after a burst of requests that all finish later', async () => {
+    const releases: Array<() => void> = [];
+    const load = jest.fn(() => new Promise<number>(resolve => releases.push(() => resolve(1))));
+    const calls = Array.from({length: 501}, (_, i) => cached(`burst-${i}`, 60_000, load));
+    while (releases.length > 0 || load.mock.calls.length < 501) {
+      releases.splice(0).forEach(release => release());
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    await Promise.all(calls);
+
+    const again = cached('burst-0', 60_000, async () => 2);
+
+    expect(await again).toBe(2);
+  });
+
+  it('does not send a queued request once the key has changed', async () => {
+    const keysSent: string[] = [];
+    const releases: Array<() => void> = [];
+    mock.fetch.mockImplementation((async (url: string) => {
+      keysSent.push(new URL(url, 'http://localhost').searchParams.get('api_key') ?? '');
+      await new Promise<void>(resolve => releases.push(resolve));
+      return {ok: true, status: 200, statusText: 'OK', headers: {get: () => null}, text: async () => '[{"t":1640995200,"v":7}]'};
+    }) as any);
+    storage().mockReturnValue('key-a');
+    // Six requests fill every slot; the seventh waits in the queue
+    const running = Array.from({length: 6}, (_, i) => METRIC_IMPL('BTC', '/addresses/active_count', start, null, `e=ex${i}`));
+    const queued = METRIC_IMPL('BTC', '/addresses/active_count', start, null, 'e=queued');
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    // A call with another key starts a new generation; it also waits for a slot
+    storage().mockReturnValue('key-b');
+    const otherKey = METRIC_IMPL('BTC', '/addresses/active_count', start, null, 'e=other-key');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    while (releases.length > 0) {
+      releases.splice(0).forEach(release => release());
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+
+    expect(await queued).toEqual([['Error: the API key changed while loading. Recalculate to load the data again.']]);
+    await Promise.all([...running, otherKey]);
+    expect(keysSent.filter(key => key === 'key-a')).toHaveLength(6);
+    expect(keysSent.filter(key => key === 'key-b')).toHaveLength(1);
+  });
+
+  it('keeps the status of a failed response whose body stalls, without retrying it', async () => {
+    const timeout = clientSettings.requestTimeout;
+    clientSettings.requestTimeout = 20;
+    let signal: AbortSignal | undefined;
+    try {
+      mock.fetch.mockImplementation(
+        (async (_url: string, init: RequestInit) => (
+          (signal = init.signal),
+          {
+            ok: false,
+            status: 401,
+            statusText: 'Unauthorized',
+            headers: {get: () => null},
+            text: () => new Promise(() => {}),
+          }
+        )) as any,
+      );
+
+      expect(await METRIC_IMPL('BTC', '/addresses/active_count', start)).toEqual([['Error: HTTP error! status: 401']]);
+      expect(mock.fetch).toHaveBeenCalledTimes(1);
+      // Its download was stopped
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      clientSettings.requestTimeout = timeout;
+    }
   });
 });

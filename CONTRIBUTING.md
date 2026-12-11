@@ -63,8 +63,10 @@ it connects to:
 
 Links the user can click (`studio.glassnode.com`, `glassnode.com`) aren't connections.
 
-It sends Glassnode only the API key (in the `X-Api-Key` header) and the arguments of its
-formulas, and it doesn't read workbook content.
+It sends Glassnode only the API key (as the `api_key` query parameter, over HTTPS) and the
+arguments of its formulas, and it doesn't read workbook content. The key can't go in a header:
+on Windows desktop, custom functions run in a runtime that allows only simple CORS requests, so
+an API request must carry no custom headers.
 
 A release that changes any of this needs **at least 15 days' notice** to customers:
 
