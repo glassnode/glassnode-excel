@@ -78,7 +78,8 @@ export async function METRIC(
     try {
       apiKey = await getApiKey();
     } catch (error) {
-      console.error('Error reading API key from storage:', describeError(error));
+      // Only the error's name: a storage error could quote the stored value, the key
+      console.error('Error reading API key from storage', error instanceof Error ? error.name : typeof error);
       return [[API_KEY_STORAGE_ERROR]];
     }
     if (!apiKey) {

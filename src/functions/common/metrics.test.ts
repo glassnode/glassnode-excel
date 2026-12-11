@@ -646,13 +646,17 @@ describe('METRIC function', () => {
       expect(again).toEqual([['new']]);
     });
 
-    it('reports a storage failure instead of "not configured"', async () => {
-      getItem().mockRejectedValue(new Error('storage unavailable'));
+    it('reports a storage failure instead of "not configured", without logging the key', async () => {
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      getItem().mockRejectedValue(new Error('storage unavailable: test-api-key'));
 
       const result = await METRIC('BTC', '/addresses/active_count', '44562');
 
       expect(result[0][0]).toBe(utilsModule.API_KEY_STORAGE_ERROR);
       expect(mock.history.get).toHaveLength(0);
+      expect(errorSpy).toHaveBeenCalled();
+      expect(JSON.stringify(errorSpy.mock.calls)).not.toContain('test-api-key');
+      errorSpy.mockRestore();
     });
 
     it('does not log the API key when a request fails', async () => {

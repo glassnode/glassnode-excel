@@ -37,9 +37,10 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
 - The API key is sent as the `api_key` query parameter again, as in 0.1.2, instead of the
   `X-Api-Key` header that 0.2.0 introduced. On Windows desktop, Excel runs custom functions in
   a runtime that allows only simple CORS requests, so with the header every formula failed
-  with "HTTP error! status: unknown" (0.2.0 was rolled back to 0.1.2). Requests to the API now
-  carry no headers at all. The key still goes only to `api.glassnode.com` over HTTPS and is
-  never logged.
+  with "HTTP error! status: unknown" (0.2.0 was rolled back to 0.1.2). Requests to the API are
+  now plain GETs with no headers set by the add-in. The key is in the request URL, sent only to
+  `api.glassnode.com` over HTTPS; the add-in never logs it, but servers and proxies on the way
+  may log URLs.
 
 ## 0.2.0 (2026-11-27)
 

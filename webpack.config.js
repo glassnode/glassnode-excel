@@ -159,14 +159,22 @@ module.exports = async (env, options) => {
           pathRewrite: {
             '^/api/glassnode': ''
           },
-          // http-proxy-middleware 3+ option names (webpack-dev-server 6 uses version 4)
-          logger: console,
+          // http-proxy-middleware 3+ option names (webpack-dev-server 6 uses version 4). No
+          // request logging: the request URL carries the API key
           on: {
             proxyReq: function(proxyReq) {
-              console.log('Proxying request to:', proxyReq.protocol + '//' + proxyReq.host + proxyReq.path);
+              console.log('Proxying request to:', proxyReq.path.split('?')[0]);
             },
-            error: function(err) {
-              console.log('Proxy error:', err.message);
+            // A fixed log line (the error can quote the key-bearing URL), and always answer, so a
+            // formula doesn't wait on a request the proxy dropped
+            error: function(err, _req, res) {
+              console.log('Proxy error:', err.code || 'unknown');
+              if (res && typeof res.writeHead === 'function' && !res.headersSent) {
+                res.writeHead(502, {'Content-Type': 'text/plain'});
+              }
+              if (res && typeof res.end === 'function') {
+                res.end('Bad gateway');
+              }
             },
           },
         }

@@ -65,7 +65,8 @@ export function errorMessage(error: unknown, notFoundIsMetric = true): string {
 }
 
 export function isDevEnv() {
-  return window?.location?.hostname === 'localhost';
+  // The functions runtime on Windows may have no window: typeof avoids a ReferenceError
+  return typeof window !== 'undefined' && window.location?.hostname === 'localhost';
 }
 
 /**

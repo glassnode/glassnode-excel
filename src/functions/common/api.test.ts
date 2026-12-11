@@ -54,25 +54,61 @@ describe('client requests', () => {
     expect(request.headers).toEqual({});
   });
 
-  it.each([
-    ['an error body that echoes the request URL', () => mock.onGet(path).reply(400, {message: `bad request: ${path}?api_key=secret-key-123`})],
-    ['a network error', () => mock.onGet(path).networkError()],
-  ])('keeps the key out of the cell and the logs on %s', async (_name, setUp) => {
-    setUp();
-    const logged: unknown[] = [];
-    const spies = (['log', 'warn', 'error'] as const).map(level =>
-      jest.spyOn(console, level).mockImplementation((...args: unknown[]) => void logged.push(args)),
-    );
-    try {
+  describe('keeps the key out of cells and logs', () => {
+    const SECRET = 'secret-key-123';
+    let logged: unknown[][];
+    let spies: jest.SpyInstance[];
+
+    beforeEach(() => {
+      logged = [];
+      spies = (['log', 'warn', 'error'] as const).map(level => jest.spyOn(console, level).mockImplementation((...args: unknown[]) => void logged.push(args)));
+    });
+    afterEach(() => spies.forEach(spy => spy.mockRestore()));
+
+    /** Every string reachable from the logged arguments, error messages and causes included. */
+    function loggedText(): string {
+      const seen = new Set<unknown>();
+      const walk = (value: unknown): string => {
+        if (value === null || typeof value !== 'object') return String(value);
+        if (seen.has(value)) return '';
+        seen.add(value);
+        const parts = Object.getOwnPropertyNames(value).map(key => walk((value as Record<string, unknown>)[key]));
+        return parts.join(' ');
+      };
+      return logged.map(walk).join('\n');
+    }
+
+    it('on a network error whose message quotes the request URL', async () => {
+      mock.fetch.mockImplementation((async (url: string) => {
+        throw new TypeError(`Failed to fetch ${url}`);
+      }) as any);
+
       const result = await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'));
 
+      expect(mock.fetch.mock.calls[0][0]).toContain(SECRET);
       expect(String(result[0][0])).toMatch(/^Error/);
-      expect(JSON.stringify(result)).not.toContain('secret-key-123');
+      expect(JSON.stringify(result)).not.toContain(SECRET);
       expect(logged.length).toBeGreaterThan(0);
-      expect(JSON.stringify(logged)).not.toContain('secret-key-123');
-    } finally {
-      spies.forEach(spy => spy.mockRestore());
-    }
+      expect(loggedText()).not.toContain(SECRET);
+    });
+
+    it('on an error body that echoes the request URL (body read without AbortController)', async () => {
+      const original = global.AbortController;
+      // Without AbortController, timedFetch hands the response straight to the client, which reads the body
+      delete (global as any).AbortController;
+      try {
+        mock.onGet(path).reply(400, {message: `bad request: ${path}?api_key=${SECRET}`});
+
+        const result = await METRIC_IMPL('BTC', '/addresses/active_count', new Date('2022-01-01T00:00:00Z'));
+
+        expect(result).toEqual([['Error: HTTP error! status: 400']]);
+        // The client read the body: its detail is logged, with the key masked
+        expect(loggedText()).toContain('bad request');
+        expect(loggedText()).not.toContain(SECRET);
+      } finally {
+        global.AbortController = original;
+      }
+    });
   });
 
   it('fetchWithSource passes headers and options through untouched', async () => {
