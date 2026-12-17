@@ -1,15 +1,53 @@
 /* global console */
 
-import axios from 'axios';
-import {apiClient, cachePrefixFor} from './api';
-import {API_KEY_MISSING_ERROR, API_KEY_STORAGE_ERROR, apiKeyHeaders, buildCacheId, buildHeaders, describeError, getApiKey, getApiUrl} from './utils';
+import {cached, cachePrefixFor, forgetApiKey, getClient, isCurrentPrefix} from './api';
+import {
+  API_KEY_CHANGED_ERROR,
+  API_KEY_MISSING_ERROR,
+  API_KEY_STORAGE_ERROR,
+  buildCacheId,
+  buildHeaders,
+  describeError,
+  errorMessage,
+  getApiKey,
+  InvalidResponseError,
+} from './utils';
 
 import {dateToUnixSeconds, unixSecondsToYyyyMmDd} from './dateUtils';
 
-// Parameters a formula may not set: the key only ever travels in the X-Api-Key header, and
+// Parameters a formula may not set: the client adds api_key from the saved key, and
 // a, s, u and source come from METRIC's own arguments. i (resolution) stays settable.
 const RESERVED_PARAMS = new Set(['api_key', 'a', 's', 'u', 'source', 'metric']);
 const METRIC_SEGMENT = /^[A-Za-z0-9_-]+$/;
+
+type ObjectResponseItem = {t: number; o: Record<string, unknown>};
+type ValueResponseItem = {t: number; v: unknown};
+type ResponseItem = ObjectResponseItem | ValueResponseItem;
+
+/**
+ * The rows of a metric response, or InvalidResponseError. Runs inside the cached request, so a
+ * malformed response is never cached. An empty list is valid (no data in the range).
+ */
+// Largest timestamp (seconds) a Date can hold
+const MAX_TIMESTAMP = 8.64e12;
+
+type Row = Record<string, unknown>;
+const isValueRow = (item: Row) => 'v' in item;
+const isObjectRow = (item: Row) => typeof item.o === 'object' && item.o !== null && !Array.isArray(item.o);
+
+function toRows(data: unknown): ResponseItem[] {
+  if (!Array.isArray(data)) throw new InvalidResponseError();
+  // Every row has the same shape as the first: all values (v) or all objects (o)
+  let shape: ((item: Row) => boolean) | null = null;
+  for (const item of data as unknown[]) {
+    if (typeof item !== 'object' || item === null) throw new InvalidResponseError();
+    const row = item as Row;
+    if (typeof row.t !== 'number' || !Number.isFinite(row.t) || Math.abs(row.t) > MAX_TIMESTAMP) throw new InvalidResponseError();
+    shape ??= isValueRow(row) ? isValueRow : isObjectRow;
+    if (!shape(row)) throw new InvalidResponseError();
+  }
+  return data as ResponseItem[];
+}
 
 /** An API value as a cell value: numbers, strings and booleans as they are, anything else as text. */
 function toCell(value: unknown): unknown {
@@ -40,11 +78,13 @@ export async function METRIC(
     try {
       apiKey = await getApiKey();
     } catch (error) {
-      console.error('Error reading API key from storage:', describeError(error));
+      // Only the error's name: a storage error could quote the stored value, the key
+      console.error('Error reading API key from storage', error instanceof Error ? error.name : typeof error);
       return [[API_KEY_STORAGE_ERROR]];
     }
     if (!apiKey) {
       console.log('API key not found');
+      forgetApiKey();
       return [[API_KEY_MISSING_ERROR]];
     }
 
@@ -90,53 +130,40 @@ export async function METRIC(
         if (RESERVED_PARAMS.has(reserved)) {
           return [[`Error: ${key} cannot be passed as a parameter; use METRIC's own arguments`]];
         }
+        if (reserved === 'f') {
+          // The add-in only reads JSON, which the client always asks for. A fixed message: the
+          // value is never echoed into the cell or the log.
+          if (value.toLowerCase() !== 'json') return [['Error: f must be json; the add-in only reads JSON']];
+          continue;
+        }
         if (key && value) {
           params[key] = value;
         } else {
-          // Log only the key: the value may be something the user didn't mean to share
-          console.warn('Invalid parameter format, expected key=value:', key || '(empty)');
+          // Never log the text: it may be something the user didn't mean to share
+          console.warn('Invalid parameter format, expected key=value');
         }
       }
     }
 
-    // Use proxy path for development, direct API for production
-    const apiUrl = `${getApiUrl()}/v1/metrics/${segments.map(encodeURIComponent).join('/')}`;
-
-    const cacheId = (await cachePrefixFor(apiKey)) + buildCacheId(params, metric);
-    type ObjectResponseItem = {t: number; o: Record<string, unknown>};
-    type ValueResponseItem = {t: number; v: unknown};
-    type ResponseItem = ObjectResponseItem | ValueResponseItem;
-    const response = await apiClient.get<ResponseItem[]>(apiUrl, {
-      params: {
-        ...params,
-        source: 'excel-add-in',
-      },
-      headers: apiKeyHeaders(apiKey),
-      cache: {
-        ttl: 3 * 60 * 1000, // 3 min
-      },
-      id: cacheId,
-    });
+    // The same path with or without its leading "/" is the same request and shares one entry
+    const path = '/' + segments.join('/');
+    const prefix = cachePrefixFor(apiKey);
+    const cacheId = prefix + buildCacheId(params, path);
+    const rawRows = await cached(cacheId, 3 * 60 * 1000 /* 3 min */, async () => toRows(await getClient(apiKey).callMetric<unknown>(path, params)));
+    // The key was changed or removed while loading: don't show the old key's data
+    if (!isCurrentPrefix(prefix)) {
+      return [[API_KEY_CHANGED_ERROR]];
+    }
 
     // If endDate is not provided and no pick is requested, limit to the first data point
-    const rawRows: ResponseItem[] = Array.isArray(response.data) ? response.data : [];
     const rows: ResponseItem[] = endTimestamp == null ? rawRows.slice(0, 1) : rawRows;
 
     if (rows.length === 0) {
       return [['No data available']];
     }
 
-    const responseType: 'value' | 'object' | null = (() => {
-      const first = rows[0];
-      if ('v' in first) return 'value';
-      if ('o' in first) return 'object';
-      return null;
-    })();
-
-    if (responseType === null) {
-      console.log('Invalid response format - Metric not supported:', rows);
-      throw new Error('Invalid response format - Metric not supported');
-    }
+    // toRows guarantees each row has v or o
+    const responseType: 'value' | 'object' = 'v' in rows[0] ? 'value' : 'object';
 
     if (responseType === 'value') {
       const valueData = rows as ValueResponseItem[];
@@ -175,18 +202,6 @@ export async function METRIC(
   } catch (error) {
     console.error('Error in METRIC function:', describeError(error));
 
-    // Handle axios-specific errors
-    if (axios.isAxiosError(error)) {
-      if (error.response?.status === 404) {
-        return [['Error: 404 metric not found - correct metric endpoint selected?']];
-      }
-      if (error.response?.status === 429) {
-        return [['Error: 429 rate limit exceeded - too many requests to the Glassnode API']];
-      }
-      return [['Error: HTTP error! status: ' + (error.response?.status || 'unknown')]];
-    }
-
-    // Return error message in Excel-compatible format
-    return [['Error: ' + (error instanceof Error ? error.message : 'Unknown error')]];
+    return [[errorMessage(error)]];
   }
 }

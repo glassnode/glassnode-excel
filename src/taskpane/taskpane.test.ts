@@ -101,4 +101,35 @@ describe('task pane API key settings', () => {
     expect(status()).toContain('Could not read the saved API key');
     expect(removeButton().disabled).toBe(false);
   });
+
+  it.each([
+    [
+      'save',
+      () => {
+        storage.setItem.mockRejectedValue(new Error(`cannot store ${SAVED_KEY}`));
+        input().value = SAVED_KEY;
+        return taskpane.saveApiKey();
+      },
+      'Could not save the API key',
+    ],
+    [
+      'remove',
+      () => {
+        storage.removeItem.mockRejectedValue(new Error(`cannot remove ${SAVED_KEY}`));
+        return taskpane.removeApiKey();
+      },
+      'Could not remove the API key',
+    ],
+  ])('does not show or log the key when a %s fails with an error quoting it', async (_name, run, expected) => {
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await run();
+
+      expect(status()).toContain(expected);
+      expect(status()).not.toContain(SAVED_KEY);
+      expect(JSON.stringify(errors.mock.calls)).not.toContain(SAVED_KEY);
+    } finally {
+      errors.mockRestore();
+    }
+  });
 });

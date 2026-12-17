@@ -58,10 +58,6 @@ async function exclusive(operation: () => Promise<void>) {
   }
 }
 
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : 'Unknown error';
-}
-
 /** Describes a saved key without revealing it: only its last four characters. */
 export function describeSavedKey(apiKey: string): string {
   const ending = apiKey.length > 8 ? ` ending in ${apiKey.slice(-4)}` : '';
@@ -82,8 +78,9 @@ export function saveApiKey() {
       // Save using OfficeRuntime.storage (works across all contexts)
       await OfficeRuntime.storage.setItem(API_KEY_STORAGE_KEY, apiKey);
     } catch (error) {
-      console.error('Error saving API key:', errorMessage(error));
-      setStatus(`Error saving API key: ${errorMessage(error)}`, COLOR_ERROR);
+      // A fixed message: a storage error could quote the value it was given, the key
+      console.error('Error saving API key', error instanceof Error ? error.name : typeof error);
+      setStatus('Could not save the API key. Please try again.', COLOR_ERROR);
       return;
     }
 
@@ -101,8 +98,8 @@ export function removeApiKey() {
     try {
       await OfficeRuntime.storage.removeItem(API_KEY_STORAGE_KEY);
     } catch (error) {
-      console.error('Error removing API key:', errorMessage(error));
-      setStatus(`Error removing API key: ${errorMessage(error)}`, COLOR_ERROR);
+      console.error('Error removing API key', error instanceof Error ? error.name : typeof error);
+      setStatus('Could not remove the API key. Please try again.', COLOR_ERROR);
       return;
     }
 
@@ -118,7 +115,7 @@ export function loadApiKey() {
       // Use OfficeRuntime.storage (works across all contexts)
       apiKey = await OfficeRuntime.storage.getItem(API_KEY_STORAGE_KEY);
     } catch (error) {
-      console.error('Error loading API key:', errorMessage(error));
+      console.error('Error loading API key', error instanceof Error ? error.name : typeof error);
       keySaved = null;
       setStatus('Could not read the saved API key. Close and reopen this pane to try again.', COLOR_ERROR);
       return;

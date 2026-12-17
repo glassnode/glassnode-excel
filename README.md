@@ -86,8 +86,9 @@ Using optional parameters:
 1. **API Key Configuration**: 
    - Open the add-in task pane in Excel
    - Enter your Glassnode API key
-   - The key is stored in the add-in's own storage (`OfficeRuntime.storage`) and sent only in
-     the `X-Api-Key` header. The field masks it, and Remove deletes it.
+   - The key is stored in the add-in's own storage (`OfficeRuntime.storage`) and sent only to
+     `api.glassnode.com`, over HTTPS, as the `api_key` query parameter. The field masks it, and
+     Remove deletes it.
 
 2. **Function Usage**:
    - Use the functions directly in Excel cells
