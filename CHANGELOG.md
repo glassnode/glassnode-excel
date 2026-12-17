@@ -7,7 +7,7 @@ serves the build of that tag. Security fixes are listed under **Security**.
 A change to the hosts the add-in connects to, the data it sends, or what it reads from the
 workbook is announced here as an **Upcoming** entry at least 15 days before it is deployed.
 
-## 0.3.0 (unreleased: set the date in the release PR just before it merges)
+## 0.3.0 (2026-12-17)
 
 ### Changed
 
