@@ -15,6 +15,13 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
   before it removes the files the build no longer has, removes nothing if an upload fails,
   and refuses an incomplete build. It only touches files in the add-in's CDN folder.
   (Maintainers only; no change to the add-in.)
+- A 429 (rate limit) now pauses every request, not only the one that got it, so a workbook
+  with many formulas waits out the limit instead of each cell giving up within a few
+  seconds. The pause follows the API's `Retry-After` or `x-rate-limit-reset` when Excel
+  lets the add-in read it; otherwise it starts at 7.5-15 s and doubles, up to 30 s. A
+  waiting request keeps its place among the 6 that run at once. After 6 pauses in a row
+  with no successful response, cells show the 429 error at once again until a request
+  succeeds. Changing the API key ends the pause.
 
 ### Security
 

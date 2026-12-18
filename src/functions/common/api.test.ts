@@ -1,4 +1,4 @@
-import {cached, cachePrefixFor, clientSettings, fetchWithSource, resetApi} from './api';
+import {cached, cachePrefixFor, clientSettings, fetchWithSource, rateLimitSettings, resetApi} from './api';
 import {METRIC as METRIC_IMPL} from './metrics';
 import {mockFetch} from './testFetch';
 
@@ -411,5 +411,167 @@ describe('client requests', () => {
     } finally {
       clientSettings.requestTimeout = timeout;
     }
+  });
+});
+
+describe('rate limit (429)', () => {
+  const start = new Date('2022-01-01T00:00:00Z');
+  const RATE_LIMITED = [['Error: 429 rate limit exceeded - too many requests to the Glassnode API']];
+  const defaults = {...rateLimitSettings};
+  let mock: ReturnType<typeof mockFetch>;
+  /** Scripted replies in order; once used up, every request gets the last one. */
+  let replies: Array<{status: number; headers?: Record<string, string>}>;
+  /** When each request was sent, in ms of fake time since the test began. */
+  let sentAt: number[];
+  let keysSent: string[];
+  let t0: number;
+
+  const reply = (status: number, headers: Record<string, string> = {}) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: String(status),
+    headers: {get: (name: string) => headers[name.toLowerCase()] ?? null},
+    text: async () => (status === 200 ? '[{"t":1640995200,"v":7}]' : ''),
+  });
+  const metric = (n: number | string = 0) => METRIC_IMPL('BTC', '/addresses/active_count', start, null, `e=ex${n}`);
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    t0 = Date.now();
+    // Client retries wait ~0 ms; pause jitter at its minimum (half the backoff)
+    clientSettings.retryDelay = 1;
+    jest.spyOn(Math, 'random').mockReturnValue(0);
+    Object.assign(rateLimitSettings, defaults);
+    mock = mockFetch();
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue('key-a');
+    resetApi();
+    replies = [];
+    sentAt = [];
+    keysSent = [];
+    mock.fetch.mockImplementation((async (url: string) => {
+      sentAt.push(Date.now() - t0);
+      keysSent.push(new URL(url, 'http://localhost').searchParams.get('api_key') ?? '');
+      const next = replies.length > 1 ? replies.shift()! : replies[0];
+      return reply(next.status, next.headers);
+    }) as any);
+  });
+
+  afterEach(() => {
+    mock.restore();
+    jest.restoreAllMocks();
+    jest.useRealTimers();
+    Object.assign(rateLimitSettings, defaults);
+  });
+
+  it('waits out a pause with backoff before retrying a 429, and shows the data', async () => {
+    replies = [{status: 429}, {status: 200}];
+    const call = metric();
+
+    await jest.advanceTimersByTimeAsync(7_499);
+    expect(sentAt).toEqual([0]);
+    await jest.advanceTimersByTimeAsync(10);
+
+    expect(await call).toEqual([[7]]);
+    // First pause: half to all of 15 s; Math.random() = 0 gives 7.5 s
+    expect(sentAt[1]).toBeGreaterThanOrEqual(7_500);
+    expect(sentAt[1]).toBeLessThan(7_510);
+  });
+
+  it('doubles the pause while 429s continue, and shows the error after three attempts', async () => {
+    replies = [{status: 429}];
+    const call = metric();
+
+    await jest.advanceTimersByTimeAsync(60_000);
+
+    expect(await call).toEqual(RATE_LIMITED);
+    expect(sentAt).toHaveLength(3);
+    // 7.5 s, then 15 s (half of 30 s, the cap)
+    expect(sentAt[1] - sentAt[0]).toBeGreaterThanOrEqual(7_500);
+    expect(sentAt[2] - sentAt[1]).toBeGreaterThanOrEqual(15_000);
+    expect(sentAt[2] - sentAt[1]).toBeLessThan(15_010);
+  });
+
+  it.each([
+    ['Retry-After in seconds', {'retry-after': '4'}, 4_000],
+    ['x-rate-limit-reset', {'x-rate-limit-reset': '9'}, 9_000],
+    ['a Retry-After beyond the cap', {'retry-after': '600'}, 30_000],
+  ])('honours %s when the response lets it be read', async (_label, headers, wait) => {
+    replies = [{status: 429, headers}, {status: 200}];
+    const call = metric();
+
+    await jest.advanceTimersByTimeAsync(wait - 1);
+    expect(sentAt).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(10);
+
+    expect(await call).toEqual([[7]]);
+    expect(sentAt[1]).toBeGreaterThanOrEqual(wait);
+  });
+
+  it('pauses every request: six 429s at once start one pause, and queued calls wait for it too', async () => {
+    replies = [...Array.from({length: 6}, () => ({status: 429})), {status: 200}];
+    const calls = Array.from({length: 8}, (_, i) => metric(i));
+
+    await jest.advanceTimersByTimeAsync(7_000);
+    // The six that went first got a 429; nothing else is sent during the pause
+    expect(sentAt).toEqual([0, 0, 0, 0, 0, 0]);
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    expect(await Promise.all(calls)).toEqual(Array.from({length: 8}, () => [[7]]));
+    // One pause of 7.5 s, not six growing ones
+    expect(sentAt.slice(6).every(at => at >= 7_500 && at < 7_510)).toBe(true);
+  });
+
+  it('starts the backoff again after a successful response', async () => {
+    replies = [{status: 429}, {status: 200}, {status: 429}, {status: 200}];
+    const first = metric(1);
+    await jest.advanceTimersByTimeAsync(8_000);
+    expect(await first).toEqual([[7]]);
+
+    const second = metric(2);
+    await jest.advanceTimersByTimeAsync(8_000);
+
+    expect(await second).toEqual([[7]]);
+    expect(sentAt[3] - sentAt[2]).toBeLessThan(7_510);
+  });
+
+  it('stops pausing once the limit has not lifted after several pauses, until a request succeeds', async () => {
+    rateLimitSettings.maxPauses = 2;
+    replies = [{status: 429}];
+    const call = metric(1);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(await call).toEqual(RATE_LIMITED);
+
+    // Two pauses in a row and no success: the next call fails at once instead of waiting again
+    const before = sentAt.length;
+    const next = metric(2);
+    await jest.advanceTimersByTimeAsync(10);
+    expect(await next).toEqual(RATE_LIMITED);
+    expect(sentAt.slice(before).every(at => at - sentAt[before] < 10)).toBe(true);
+  });
+
+  it('ends a pause when the key changes: waiting calls show the key-changed error and send nothing more', async () => {
+    replies = [{status: 429}, {status: 200}];
+    const waiting = metric(1);
+    await jest.advanceTimersByTimeAsync(10);
+    expect(keysSent).toEqual(['key-a']);
+
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue('key-b');
+    const otherKey = metric(2);
+    await jest.advanceTimersByTimeAsync(10);
+
+    expect(await waiting).toEqual([['Error: the API key changed while loading. Recalculate to load the data again.']]);
+    // The new key doesn't wait for the old key's pause
+    expect(await otherKey).toEqual([[7]]);
+    expect(keysSent).toEqual(['key-a', 'key-b']);
+  });
+
+  it('logs nothing while it waits', async () => {
+    const spies = (['log', 'warn', 'error'] as const).map(level => jest.spyOn(console, level).mockImplementation(() => {}));
+    replies = [{status: 429}, {status: 200}];
+    const call = metric();
+    await jest.advanceTimersByTimeAsync(8_000);
+
+    expect(await call).toEqual([[7]]);
+    spies.forEach(spy => expect(spy).not.toHaveBeenCalled());
   });
 });

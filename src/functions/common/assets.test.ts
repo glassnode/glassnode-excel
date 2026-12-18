@@ -1,5 +1,5 @@
 import {ASSETS} from './assets';
-import {clientSettings, resetApi} from './api';
+import {clientSettings, rateLimitSettings, resetApi} from './api';
 import {mockFetch} from './testFetch';
 import {API_KEY_STORAGE_ERROR} from './utils';
 
@@ -17,6 +17,8 @@ describe('ASSETS function', () => {
 
     // Retried failures (429, 5xx, network errors) should not slow the tests
     clientSettings.retryDelay = 1;
+    rateLimitSettings.baseDelay = 2;
+    rateLimitSettings.maxDelay = 2;
     mock = mockFetch();
     (global as any).OfficeRuntime.storage.getItem.mockReturnValue('test-api-key');
 
