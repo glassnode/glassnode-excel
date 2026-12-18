@@ -1,0 +1,204 @@
+/**
+ * @jest-environment node
+ */
+// deploy.sh uploads the new build before it removes old files, and only ever touches the
+// CDN folder it is given. It runs here against test/fake-gsutil, which stores gs:// objects
+// in a temporary directory; PATH holds no real gsutil, so nothing reaches a bucket.
+import {spawnSync} from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+const root = path.join(__dirname, '..');
+const DEST = 'gs://test-bucket/msexcel';
+const describeUnix = process.platform === 'win32' ? describe.skip : describe;
+
+const CLEAN = JSON.stringify({tag: 'v1.0.0', commit: 'abc', dirty: false});
+
+// Build A and build B share most names; the hashed CSS and one asset differ.
+const BUILD_A: Record<string, string> = {
+  'version.json': CLEAN,
+  'manifest.xml': '<manifest>A</manifest>',
+  'taskpane.html': '<link href="aaa111.css">A',
+  'functions.html': 'A',
+  'commands.html': 'A',
+  'functions.json': '{"A":1}',
+  'functions.js': 'A',
+  'taskpane.js': 'A',
+  'aaa111.css': 'A',
+  'aaa111.css.map': 'A',
+  'assets/icon-16.png': 'A',
+  'assets/old-only.png': 'A',
+};
+const BUILD_B: Record<string, string> = {
+  'version.json': JSON.stringify({tag: 'v1.0.1', commit: 'def', dirty: false}),
+  'manifest.xml': '<manifest>B</manifest>',
+  'taskpane.html': '<link href="bbb222.css">B',
+  'functions.html': 'B',
+  'commands.html': 'B',
+  'functions.json': '{"B":1}',
+  'functions.js': 'B',
+  'taskpane.js': 'B',
+  'bbb222.css': 'B',
+  'bbb222.css.map': 'B',
+  'assets/icon-16.png': 'B',
+  'assets/new-only.png': 'B',
+};
+
+let tmp: string;
+let gcs: string;
+let log: string;
+
+function writeTree(dir: string, files: Record<string, string>) {
+  fs.rmSync(dir, {recursive: true, force: true});
+  for (const [rel, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), {recursive: true});
+    fs.writeFileSync(path.join(dir, rel), content);
+  }
+}
+
+function listTree(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const out: string[] = [];
+  const walk = (d: string) => {
+    for (const e of fs.readdirSync(d, {withFileTypes: true})) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else out.push(path.relative(dir, p).split(path.sep).join('/'));
+    }
+  };
+  walk(dir);
+  return out.sort();
+}
+
+function deploy(build: Record<string, string>, env: Record<string, string> = {}) {
+  writeTree(path.join(tmp, 'dist'), build);
+  fs.writeFileSync(log, '');
+  return spawnSync('bash', [path.join(root, 'deploy.sh')], {
+    cwd: tmp,
+    encoding: 'utf8',
+    env: {
+      PATH: `${path.join(tmp, 'bin')}:/usr/bin:/bin`,
+      FAKE_GCS_ROOT: gcs,
+      FAKE_GSUTIL_LOG: log,
+      CDN_BUCKET_PATH: DEST,
+      ...env,
+    },
+  });
+}
+
+const live = () => listTree(path.join(gcs, 'test-bucket', 'msexcel'));
+const liveFile = (rel: string) => fs.readFileSync(path.join(gcs, 'test-bucket', 'msexcel', rel), 'utf8');
+const calls = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean);
+
+describeUnix('deploy.sh', () => {
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-test-'));
+    gcs = path.join(tmp, 'gcs');
+    log = path.join(tmp, 'gsutil.log');
+    fs.mkdirSync(path.join(tmp, 'bin'));
+    fs.copyFileSync(path.join(root, 'test', 'fake-gsutil'), path.join(tmp, 'bin', 'gsutil'));
+    fs.chmodSync(path.join(tmp, 'bin', 'gsutil'), 0o755);
+    // A sibling folder with a name that starts like the target, and a file at the bucket root.
+    writeTree(path.join(gcs, 'test-bucket', 'msexcel-test'), {'taskpane.html': 'test build', 'x.css': 't'});
+    fs.writeFileSync(path.join(gcs, 'test-bucket', 'msexcel.txt'), 'root file');
+  });
+
+  afterEach(() => fs.rmSync(tmp, {recursive: true, force: true}));
+
+  const siblingsUntouched = () => {
+    expect(listTree(path.join(gcs, 'test-bucket', 'msexcel-test'))).toEqual(['taskpane.html', 'x.css']);
+    expect(fs.readFileSync(path.join(gcs, 'test-bucket', 'msexcel.txt'), 'utf8')).toBe('root file');
+  };
+
+  it('deploys into an empty folder', () => {
+    const r = deploy(BUILD_A);
+    expect(r.stderr).toBe('');
+    expect(r.status).toBe(0);
+    expect(live()).toEqual(Object.keys(BUILD_A).sort());
+    expect(r.stdout).toContain('Nothing to remove.');
+    siblingsUntouched();
+  });
+
+  it.each([DEST, `${DEST}/`, `${DEST}//`])('replaces build A with build B (CDN_BUCKET_PATH=%s)', dest => {
+    expect(deploy(BUILD_A).status).toBe(0);
+    const r = deploy(BUILD_B, {CDN_BUCKET_PATH: dest});
+    expect(r.stderr).toBe('');
+    expect(r.status).toBe(0);
+    expect(live()).toEqual(Object.keys(BUILD_B).sort());
+    for (const [rel, content] of Object.entries(BUILD_B)) expect(liveFile(rel)).toBe(content);
+    siblingsUntouched();
+  });
+
+  it('uploads assets, then pages, then manifest and version, and removes only afterwards', () => {
+    deploy(BUILD_A);
+    expect(deploy(BUILD_B).status).toBe(0);
+    const c = calls();
+    const cpIndex = (rel: string) => c.findIndex(l => l.includes(` cp dist/${rel} `) || l.startsWith(`cp dist/${rel} `));
+    const last = (rels: string[]) => Math.max(...rels.map(cpIndex));
+    const first = (rels: string[]) => Math.min(...rels.map(cpIndex));
+    const assets = ['functions.js', 'taskpane.js', 'bbb222.css', 'bbb222.css.map', 'assets/icon-16.png', 'assets/new-only.png'];
+    const pages = ['taskpane.html', 'functions.html', 'commands.html', 'functions.json'];
+    const entry = ['manifest.xml', 'version.json'];
+    for (const rel of [...assets, ...pages, ...entry]) expect(cpIndex(rel)).toBeGreaterThanOrEqual(0);
+    expect(last(assets)).toBeLessThan(first(pages));
+    expect(last(pages)).toBeLessThan(first(entry));
+    const rm = c.findIndex(l => l.includes('rm -I'));
+    expect(rm).toBeGreaterThan(last(entry));
+    expect(rm).toBeGreaterThan(c.findIndex(l => l.startsWith('setmeta')));
+    expect(c[cpIndex('functions.js')]).toBe(`-h Cache-Control:no-cache, max-age=0 cp dist/functions.js ${DEST}/functions.js`);
+    expect(c).toContain(`setmeta -h Cache-Control:no-cache, max-age=0 ${DEST}/functions.js`);
+  });
+
+  it.each(['bbb222.css', 'taskpane.html', 'version.json'])('keeps build A when uploading %s fails', failing => {
+    deploy(BUILD_A);
+    const r = deploy(BUILD_B, {FAKE_GSUTIL_FAIL_ON: failing});
+    expect(r.status).not.toBe(0);
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
+    // Every file of build A is still there; the new build may be partly uploaded on top.
+    for (const rel of Object.keys(BUILD_A)) expect(live()).toContain(rel);
+    expect(liveFile('aaa111.css')).toBe('A');
+    siblingsUntouched();
+  });
+
+  it('removes nothing when listing the folder fails', () => {
+    deploy(BUILD_A);
+    const r = deploy(BUILD_B, {FAKE_GSUTIL_FAIL_LS: '1'});
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('nothing was removed');
+    expect(live()).toContain('aaa111.css');
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
+  });
+
+  it.each([
+    '',
+    'gs://test-bucket',
+    'gs://test-bucket/',
+    'gs://',
+    'gs:///msexcel',
+    'gs://test-bucket/*',
+    'gs://test-bucket/msexcel*',
+    'gs://test-bucket/..',
+    'gs://test-bucket/msexcel/../x',
+    'gs://test-bucket//msexcel',
+    'test-bucket/msexcel',
+    '/tmp/msexcel',
+  ])('refuses CDN_BUCKET_PATH=%p without calling gsutil', dest => {
+    writeTree(path.join(gcs, 'test-bucket', 'msexcel'), BUILD_A);
+    const r = deploy(BUILD_B, {CDN_BUCKET_PATH: dest});
+    expect(r.status).not.toBe(0);
+    expect(calls()).toEqual([]);
+    expect(live()).toEqual(Object.keys(BUILD_A).sort());
+    siblingsUntouched();
+  });
+
+  it.each([
+    ['a dirty build', {...BUILD_B, 'version.json': JSON.stringify({tag: 'v1.0.1', dirty: true})}],
+    ['an untagged build', {...BUILD_B, 'version.json': JSON.stringify({tag: '', dirty: false})}],
+  ])('refuses %s without calling gsutil', (_name, build) => {
+    const r = deploy(build);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('not a clean build of a release tag');
+    expect(calls()).toEqual([]);
+  });
+});
