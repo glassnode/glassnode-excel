@@ -77,8 +77,10 @@ function listTree(dir: string): string[] {
   return out.sort();
 }
 
-function deploy(build: Record<string, string>, env: Record<string, string> = {}) {
+// Writes the build to dist/ (then calls prepare, if given) and runs deploy.sh.
+function deploy(build: Record<string, string>, env: Record<string, string> = {}, prepare?: (dist: string) => void) {
   writeTree(path.join(tmp, 'dist'), build);
+  prepare?.(path.join(tmp, 'dist'));
   fs.writeFileSync(log, '');
   return spawnSync('bash', [path.join(root, 'deploy.sh')], {
     cwd: tmp,
@@ -227,6 +229,35 @@ describeUnix('deploy.sh', () => {
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('manifest.xml refers to assets/icon-32.png');
     expect(calls()).toEqual([]);
+  });
+
+  it('refuses a build whose files differ only in case from what the manifest needs, or are symlinks', () => {
+    const wrongCase: Record<string, string> = {...BUILD_B, 'assets/Icon-32.png': 'B'};
+    delete wrongCase['assets/icon-32.png'];
+    let r = deploy(wrongCase);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('manifest.xml refers to assets/icon-32.png');
+    expect(calls()).toEqual([]);
+    const noBundle = {...BUILD_B};
+    delete noBundle['taskpane.js'];
+    r = deploy(noBundle, {}, dist => {
+      fs.writeFileSync(path.join(tmp, 'elsewhere.js'), 'B');
+      fs.symlinkSync(path.join(tmp, 'elsewhere.js'), path.join(dist, 'taskpane.js'));
+    });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('dist/taskpane.js is missing');
+    expect(calls()).toEqual([]);
+  });
+
+  it('publishes neither manifest.xml nor version.json when a page did not arrive', () => {
+    // Into an empty folder: a page that is already there from build A would pass the check.
+    const r = deploy(BUILD_B, {FAKE_GSUTIL_DROP: 'functions.html'});
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('functions.html');
+    expect(live()).not.toContain('version.json');
+    expect(live()).not.toContain('manifest.xml');
+    expect(calls().some(l => l.includes('cp dist/version.json') || l.includes('cp dist/manifest.xml'))).toBe(false);
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
   });
 
   it('refuses a build with a wildcard in a file name', () => {

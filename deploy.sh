@@ -52,20 +52,22 @@ while IFS= read -r rel; do
 done < "$WORK/local"
 
 # A build with a missing page, script or referenced file would replace a working one.
+# Checked against the exact list of files that get uploaded (case-sensitive, no symlinks).
+in_build() { LC_ALL=C grep -Fxq -- "$1" "$WORK/local"; }
 for rel in manifest.xml version.json taskpane.html taskpane.js functions.html functions.js \
   functions.json commands.html commands.js polyfill.js; do
-  [ -f "dist/$rel" ] || { echo "dist/$rel is missing: build first (npm run build)" >&2; exit 1; }
+  in_build "$rel" || { echo "dist/$rel is missing: build first (npm run build)" >&2; exit 1; }
 done
 # Files the pages load by relative URL, and files manifest.xml points to on the CDN.
 for page in dist/*.html; do
   grep -oE '(src|href)="[^"]*"' "$page" | sed -E 's/^(src|href)="//; s/"$//; s/[?#].*$//' \
     | { grep -vE '^$|^[A-Za-z][A-Za-z0-9+.-]*:|^//' || true; } | while IFS= read -r ref; do
-      [ -f "dist/$ref" ] || { echo "$page refers to $ref, which is not in dist" >&2; exit 1; }
+      in_build "$ref" || { echo "$page refers to $ref, which is not in dist" >&2; exit 1; }
     done
 done
 grep -oE 'https://cdn-msoffice\.glassnode\.com/[^/"]+/[^"?#]+' dist/manifest.xml \
   | sed -E 's|^https://[^/]+/[^/]+/||' | while IFS= read -r ref; do
-    [ -f "dist/$ref" ] || { echo "dist/manifest.xml refers to $ref, which is not in dist" >&2; exit 1; }
+    in_build "$ref" || { echo "dist/manifest.xml refers to $ref, which is not in dist" >&2; exit 1; }
   done
 
 # Upload order: everything a page loads, then the pages, then what points at the pages.
@@ -124,7 +126,9 @@ list_remote() {
 verify_uploaded() {
   list_remote
   LC_ALL=C sort "$1" > "$WORK/expected"
-  if LC_ALL=C comm -13 "$WORK/remote.rel" "$WORK/expected" | grep .; then
+  LC_ALL=C comm -13 "$WORK/remote.rel" "$WORK/expected" > "$WORK/missing"
+  if [ -s "$WORK/missing" ]; then
+    cat "$WORK/missing" >&2
     echo "These files are not in $BUCKET_PATH after the upload; stopped, nothing was removed." >&2
     exit 1
   fi
