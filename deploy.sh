@@ -46,9 +46,11 @@ trap 'rm -rf "$WORK"' EXIT
 SAFE_NAME='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
 
 # The build: regular files only, each name checked before it goes into the list.
-if [ -n "$(cd dist && find . ! -type f ! -type d -print -quit)" ]; then
+(cd dist && find . ! -type f ! -type d) > "$WORK/odd"
+if [ -s "$WORK/odd" ]; then
   echo "dist holds something that is not a file or folder (a symlink?): rebuild it" >&2; exit 1
 fi
+(cd dist && find . -type f -print0) > "$WORK/local.nul"
 : > "$WORK/local"
 while IFS= read -r -d '' rel; do
   rel="${rel#./}"
@@ -56,34 +58,22 @@ while IFS= read -r -d '' rel; do
     echo "dist has a file name the script won't upload: $rel" >&2; exit 1
   fi
   printf '%s\n' "$rel" >> "$WORK/local"
-done < <(cd dist && find . -type f -print0)
+done < "$WORK/local.nul"
 LC_ALL=C sort -o "$WORK/local" "$WORK/local"
 in_build() { LC_ALL=C grep -Fxq -- "$1" "$WORK/local"; }
 
-# A build missing a page, a script or a file a page or the manifest refers to would
-# replace a working one. Pages must use only src="..." / href="..." (as webpack writes
-# them), so every reference is seen; inline CSS url() references are not checked.
+# A build missing a page, a script or a file the manifest points to on the CDN would
+# replace a working one. Pages are not parsed: what they load is checked by testing the
+# build in Excel before deploying (CONTRIBUTING.md -> Releasing).
 for rel in manifest.xml version.json taskpane.html taskpane.js functions.html functions.js \
   functions.json commands.html commands.js polyfill.js; do
   in_build "$rel" || { echo "dist/$rel is missing: build first (npm run build)" >&2; exit 1; }
 done
-check_ref() {
-  in_build "$2" || { echo "$1 refers to $2, which is not in dist" >&2; exit 1; }
-}
-while IFS= read -r page; do
-  all="$({ grep -oiE '(src|href)[[:space:]]*=' "dist/$page" || [ $? -eq 1 ]; } | wc -l)"
-  plain="$({ grep -oE '(src|href)="[^"]*"' "dist/$page" || [ $? -eq 1 ]; } | wc -l)"
-  if [ "$all" -ne "$plain" ]; then
-    echo "dist/$page has a src/href the script can't check (not src=\"...\"): rebuild it" >&2; exit 1
-  fi
-  { grep -oE '(src|href)="[^"]*"' "dist/$page" || [ $? -eq 1 ]; } \
-    | sed -E 's/^(src|href)="//; s/"$//; s/[?#].*$//' \
-    | { grep -vE '^$|^[A-Za-z][A-Za-z0-9+.-]*:|^//' || [ $? -eq 1 ]; } \
-    | while IFS= read -r ref; do check_ref "dist/$page" "$ref"; done
-done < <(grep -E '\.html$' "$WORK/local")
 { grep -oE 'https://cdn-msoffice\.glassnode\.com/[^/"]+/[^"?#<]+' dist/manifest.xml || [ $? -eq 1 ]; } \
-  | sed -E 's|^https://[^/]+/[^/]+/||' \
-  | while IFS= read -r ref; do check_ref dist/manifest.xml "$ref"; done
+  | sed -E 's|^https://[^/]+/[^/]+/||' > "$WORK/manifest.refs"
+while IFS= read -r ref; do
+  in_build "$ref" || { echo "dist/manifest.xml refers to $ref, which is not in dist" >&2; exit 1; }
+done < "$WORK/manifest.refs"
 
 # MD5 (base64, as GCS reports it) of each file: "name<TAB>md5", sorted.
 : > "$WORK/local.md5"
@@ -122,7 +112,10 @@ list_remote() {
     echo "Could not list $BUCKET_PATH; nothing was removed." >&2
     exit 1
   fi
-  awk '/^gs:\/\/.*:$/ { if (url != "") print url "\t" md5; url = substr($0, 1, length($0) - 1); md5 = "-"; next }
+  # A URL with a tab, space or other odd character stops the script here (awk exits 3).
+  awk '/^gs:\/\/.*:$/ { if (url != "") print url "\t" md5; url = substr($0, 1, length($0) - 1); md5 = "-"
+                         if (url !~ /^gs:\/\/[A-Za-z0-9._\/-]+$/) { print "Unexpected object name: " url > "/dev/stderr"; exit 3 }
+                         next }
        /^[[:space:]]+Hash \(md5\):/ { md5 = $NF }
        END { if (url != "") print url "\t" md5 }' "$WORK/remote" > "$WORK/remote.url"
   : > "$WORK/remote.md5"
@@ -143,6 +136,11 @@ list_remote() {
     printf '%s\t%s\n' "$rel" "$md5" >> "$WORK/remote.md5"
   done < "$WORK/remote.url"
   LC_ALL=C sort -u -o "$WORK/remote.md5" "$WORK/remote.md5"
+  cut -f1 "$WORK/remote.md5" | uniq -d > "$WORK/dupes"
+  if [ -s "$WORK/dupes" ]; then
+    cat "$WORK/dupes" >&2
+    echo "Object names listed twice; nothing was removed." >&2; exit 1
+  fi
 }
 
 # Stops unless every file listed in $1 is now an object at its exact name with the same

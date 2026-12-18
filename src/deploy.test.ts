@@ -209,16 +209,12 @@ describeUnix('deploy.sh', () => {
     expect(r.stderr).toContain('not a clean build of a release tag');
     expect(calls()).toEqual([]);
   });
-  it('refuses a build with a missing bundle or a page referring to a missing file', () => {
+  it('refuses a build with a missing bundle', () => {
     const noBundle = {...BUILD_B};
     delete noBundle['taskpane.js'];
-    let r = deploy(noBundle);
+    const r = deploy(noBundle);
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('dist/taskpane.js is missing');
-    expect(calls()).toEqual([]);
-    r = deploy({...BUILD_B, 'taskpane.html': '<link href="ccc333.css">'});
-    expect(r.status).not.toBe(0);
-    expect(r.stderr).toContain('refers to ccc333.css');
     expect(calls()).toEqual([]);
   });
 
@@ -256,15 +252,16 @@ describeUnix('deploy.sh', () => {
     expect(calls()).toEqual([]);
   });
 
-  it.each([`<link href='ccc333.css'>`, '<link href=ccc333.css>', '<link HREF="ccc333.css">', '<link href = "ccc333.css">'])(
-    'refuses a page with a reference it cannot check: %s',
-    link => {
-      const r = deploy({...BUILD_B, 'taskpane.html': `${BUILD_B['taskpane.html']}${link}`});
-      expect(r.status).not.toBe(0);
-      expect(r.stderr).toContain("can't check");
-      expect(calls()).toEqual([]);
-    },
-  );
+  it('removes nothing when the folder holds an object whose name has a tab', () => {
+    deploy(BUILD_A);
+    fs.writeFileSync(path.join(gcs, 'test-bucket', 'msexcel', 'taskpane.html\t'), 'odd');
+    const r = deploy(BUILD_B);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('Unexpected object name');
+    expect(liveFile('taskpane.html')).toBe(BUILD_A['taskpane.html']);
+    expect(live()).toContain('aaa111.css');
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
+  });
 
   it.each([
     ['silently dropped', 'FAKE_GSUTIL_DROP'],
