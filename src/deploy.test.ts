@@ -19,9 +19,11 @@ const CLEAN = JSON.stringify({tag: 'v1.0.0', commit: 'abc', dirty: false});
 const BUILD_A: Record<string, string> = {
   'version.json': CLEAN,
   'manifest.xml': '<manifest>A</manifest>',
-  'taskpane.html': '<link href="aaa111.css">A',
-  'functions.html': 'A',
-  'commands.html': 'A',
+  'taskpane.html': `<link href="aaa111.css"><script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script><script src="polyfill.js"></script><script src="taskpane.js"></script><img src="assets/icon-16.png"><a href="#top">A</a>`,
+  'functions.html': '<script src="functions.js?v=1"></script>A',
+  'commands.html': '<script src="commands.js"></script>A',
+  'commands.js': 'A',
+  'polyfill.js': 'A',
   'functions.json': '{"A":1}',
   'functions.js': 'A',
   'taskpane.js': 'A',
@@ -33,9 +35,11 @@ const BUILD_A: Record<string, string> = {
 const BUILD_B: Record<string, string> = {
   'version.json': JSON.stringify({tag: 'v1.0.1', commit: 'def', dirty: false}),
   'manifest.xml': '<manifest>B</manifest>',
-  'taskpane.html': '<link href="bbb222.css">B',
-  'functions.html': 'B',
-  'commands.html': 'B',
+  'taskpane.html': `<link href="bbb222.css"><script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script><script src="polyfill.js"></script><script src="taskpane.js"></script><img src="assets/icon-16.png"><a href="#top">B</a>`,
+  'functions.html': '<script src="functions.js?v=1"></script>B',
+  'commands.html': '<script src="commands.js"></script>B',
+  'commands.js': 'B',
+  'polyfill.js': 'B',
   'functions.json': '{"B":1}',
   'functions.js': 'B',
   'taskpane.js': 'B',
@@ -137,7 +141,7 @@ describeUnix('deploy.sh', () => {
     const cpIndex = (rel: string) => c.findIndex(l => l.includes(` cp dist/${rel} `) || l.startsWith(`cp dist/${rel} `));
     const last = (rels: string[]) => Math.max(...rels.map(cpIndex));
     const first = (rels: string[]) => Math.min(...rels.map(cpIndex));
-    const assets = ['functions.js', 'taskpane.js', 'bbb222.css', 'bbb222.css.map', 'assets/icon-16.png', 'assets/new-only.png'];
+    const assets = ['functions.js', 'taskpane.js', 'commands.js', 'polyfill.js', 'bbb222.css', 'bbb222.css.map', 'assets/icon-16.png', 'assets/new-only.png'];
     const pages = ['taskpane.html', 'functions.html', 'commands.html', 'functions.json'];
     const entry = ['manifest.xml', 'version.json'];
     for (const rel of [...assets, ...pages, ...entry]) expect(cpIndex(rel)).toBeGreaterThanOrEqual(0);
@@ -200,5 +204,50 @@ describeUnix('deploy.sh', () => {
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('not a clean build of a release tag');
     expect(calls()).toEqual([]);
+  });
+  it('refuses a build with a missing bundle or a page referring to a missing file', () => {
+    const noBundle = {...BUILD_B};
+    delete noBundle['taskpane.js'];
+    let r = deploy(noBundle);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('dist/taskpane.js is missing');
+    expect(calls()).toEqual([]);
+    r = deploy({...BUILD_B, 'taskpane.html': '<link href="ccc333.css">'});
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('refers to ccc333.css');
+    expect(calls()).toEqual([]);
+  });
+
+  it('refuses a build with a wildcard in a file name', () => {
+    const r = deploy({...BUILD_B, 'assets/[x].png': 'B'});
+    expect(r.status).not.toBe(0);
+    expect(calls()).toEqual([]);
+  });
+
+  it('removes nothing when the metadata step fails', () => {
+    deploy(BUILD_A);
+    const r = deploy(BUILD_B, {FAKE_GSUTIL_FAIL_SETMETA: '1'});
+    expect(r.status).not.toBe(0);
+    expect(live()).toContain('aaa111.css');
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
+  });
+
+  it('removes nothing when a file of the build is not at its name after the upload', () => {
+    deploy(BUILD_A);
+    const r = deploy(BUILD_B, {FAKE_GSUTIL_DROP: 'bbb222.css'});
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('nothing was removed');
+    expect(live()).toContain('aaa111.css');
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
+  });
+
+  it('removes nothing when the folder holds an object with a wildcard in its name', () => {
+    deploy(BUILD_A);
+    fs.writeFileSync(path.join(gcs, 'test-bucket', 'msexcel', '**'), 'odd');
+    const r = deploy(BUILD_B);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('Unexpected object name');
+    expect(live()).toContain('aaa111.css');
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
   });
 });

@@ -5,11 +5,13 @@
 # The bucket path is not committed: set CDN_BUCKET_PATH to it, e.g.
 #   CDN_BUCKET_PATH="gs://<bucket>/msexcel" ./deploy.sh
 #
-# The new build is uploaded first and only then are the files that are no longer part of
-# it removed, so the folder always holds a complete build. Uploads go in three steps so a
-# page never refers to a file that isn't there yet: assets and scripts, then the HTML pages
-# and functions.json, then manifest.xml and version.json. If any step fails, the script
-# stops before removing anything. It only ever touches objects under CDN_BUCKET_PATH/.
+# The new build is uploaded over the live one and only then are the files that are no
+# longer part of it removed, so the add-in stays available during a release. Uploads go in
+# three steps so a page never refers to a file that isn't there yet: assets and scripts,
+# then the HTML pages and functions.json, then manifest.xml and version.json. If an upload,
+# the metadata step, the listing or the check that every file arrived fails, the script
+# stops before removing anything (the folder may then mix old and new files: run it again).
+# It only ever touches objects under CDN_BUCKET_PATH/. One deploy at a time.
 # src/deploy.test.ts runs it against a stub gsutil and a local directory.
 set -euo pipefail
 
@@ -38,16 +40,36 @@ fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+# Plain names only: gsutil expands wildcards (* ? [ ]) in object names, also in rm -I.
+SAFE_NAME='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
+
 # Files of the new build, relative to dist/, sorted.
 (cd dist && find . -type f | sed 's|^\./||') | LC_ALL=C sort > "$WORK/local"
+while IFS= read -r rel; do
+  if ! [[ "$rel" =~ $SAFE_NAME ]]; then
+    echo "dist has a file name the script won't upload: $rel" >&2; exit 1
+  fi
+done < "$WORK/local"
+
+# A build with a missing page, script or referenced file would replace a working one.
+for rel in manifest.xml version.json taskpane.html taskpane.js functions.html functions.js \
+  functions.json commands.html commands.js polyfill.js; do
+  [ -f "dist/$rel" ] || { echo "dist/$rel is missing: build first (npm run build)" >&2; exit 1; }
+done
+for page in dist/*.html; do
+  grep -oE '(src|href)="[^"]*"' "$page" | sed -E 's/^(src|href)="//; s/"$//; s/[?#].*$//' \
+    | { grep -vE '^$|^[A-Za-z][A-Za-z0-9+.-]*:|^//' || true; } | while IFS= read -r ref; do
+      [ -f "dist/$ref" ] || { echo "$page refers to $ref, which is not in dist" >&2; exit 1; }
+    done
+done
 
 # Upload order: everything a page loads, then the pages, then what points at the pages.
 : > "$WORK/assets"; : > "$WORK/pages"; : > "$WORK/entry"
 while IFS= read -r rel; do
   case "$rel" in
-    version.json|manifest.xml) echo "$rel" >> "$WORK/entry" ;;
-    *.html|functions.json) echo "$rel" >> "$WORK/pages" ;;
-    *) echo "$rel" >> "$WORK/assets" ;;
+    version.json|manifest.xml) printf '%s\n' "$rel" >> "$WORK/entry" ;;
+    *.html|functions.json) printf '%s\n' "$rel" >> "$WORK/pages" ;;
+    *) printf '%s\n' "$rel" >> "$WORK/assets" ;;
   esac
 done < "$WORK/local"
 
@@ -75,7 +97,7 @@ gsutil setmeta -h "Cache-Control:no-cache, max-age=0" "${PREFIX}functions.js"
 # Step 2: Remove the files that are no longer part of the build
 echo "Removing files in $BUCKET_PATH that are not in this build..."
 if ! gsutil ls "${PREFIX}**" > "$WORK/remote" 2> "$WORK/ls.err"; then
-  # gsutil fails when nothing matches; that only happens if the upload left nothing.
+  # gsutil fails when nothing matches; after an upload that only happens on an error.
   cat "$WORK/ls.err" >&2
   echo "Could not list $BUCKET_PATH; nothing was removed." >&2
   exit 1
@@ -88,11 +110,21 @@ while IFS= read -r url; do
     *) echo "Unexpected object outside $PREFIX: $url; nothing was removed." >&2; exit 1 ;;
   esac
   rel="${url#"$PREFIX"}"
-  # Skip folder placeholders ("name/") and anything odd; never remove those.
-  case "$rel" in ''|*/|..|../*|*/../*|*/..) continue ;; esac
-  echo "$rel" >> "$WORK/remote.rel"
+  # Leave folder placeholders ("name/") alone.
+  case "$rel" in ''|*/) continue ;; esac
+  if ! [[ "$rel" =~ $SAFE_NAME ]]; then
+    echo "Unexpected object name $url (wildcard or odd character); nothing was removed." >&2
+    echo "Remove or rename it by hand, then run the script again." >&2
+    exit 1
+  fi
+  printf '%s\n' "$rel" >> "$WORK/remote.rel"
 done < "$WORK/remote"
 LC_ALL=C sort -u "$WORK/remote.rel" -o "$WORK/remote.rel"
+# Every file of the new build must be at its exact name before anything goes.
+if LC_ALL=C comm -13 "$WORK/remote.rel" "$WORK/local" | grep .; then
+  echo "These files of the build are not in $BUCKET_PATH after the upload; nothing was removed." >&2
+  exit 1
+fi
 LC_ALL=C comm -23 "$WORK/remote.rel" "$WORK/local" | sed "s|^|${PREFIX}|" > "$WORK/stale"
 
 if [ -s "$WORK/stale" ]; then

@@ -12,8 +12,8 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
 ### Changed
 
 - Releases no longer take the add-in offline: `deploy.sh` uploads the new build before it
-  removes the files the build no longer has, and removes nothing if an upload fails. It
-  only touches files in the add-in's CDN folder. (Maintainers only; no change to the add-in.)
+  removes the files the build no longer has, removes nothing if an upload fails, and refuses
+  an incomplete build. It only touches files in the add-in's CDN folder. (Maintainers only; no change to the add-in.)
 
 ### Security
 

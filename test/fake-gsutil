@@ -2,7 +2,9 @@
 # Stub of the gsutil commands deploy.sh uses, backed by a local directory, for
 # src/deploy.test.ts. gs://<bucket>/<name> is the file $FAKE_GCS_ROOT/<bucket>/<name>.
 # Each call is appended to $FAKE_GSUTIL_LOG. A cp or rm whose source or destination
-# ends with $FAKE_GSUTIL_FAIL_ON fails; FAKE_GSUTIL_FAIL_LS=1 makes ls fail.
+# ends with $FAKE_GSUTIL_FAIL_ON fails; a cp to a name ending with $FAKE_GSUTIL_DROP
+# reports success but stores nothing; FAKE_GSUTIL_FAIL_LS=1 makes ls fail and
+# FAKE_GSUTIL_FAIL_SETMETA=1 makes setmeta fail.
 set -euo pipefail
 : "${FAKE_GCS_ROOT:?}" "${FAKE_GSUTIL_LOG:?}"
 
@@ -29,11 +31,13 @@ case "$cmd" in
   cp)
     [ $# -eq 2 ] || { echo "fake-gsutil: cp takes SRC DST" >&2; exit 2; }
     if fails "$1" || fails "$2"; then echo "fake-gsutil: simulated failure: $2" >&2; exit 1; fi
+    if [ -n "${FAKE_GSUTIL_DROP:-}" ] && [[ "$2" == *"$FAKE_GSUTIL_DROP" ]]; then exit 0; fi
     dst="$(to_path "$2")"
     mkdir -p "$(dirname "$dst")"
     cp "$1" "$dst"
     ;;
   setmeta)
+    [ "${FAKE_GSUTIL_FAIL_SETMETA:-}" = "1" ] && { echo "fake-gsutil: simulated setmeta failure" >&2; exit 1; }
     [ "$1" = "-h" ] && shift 2
     [ -f "$(to_path "$1")" ] || { echo "fake-gsutil: No URLs matched: $1" >&2; exit 1; }
     ;;
