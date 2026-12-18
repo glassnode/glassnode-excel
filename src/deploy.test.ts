@@ -18,7 +18,8 @@ const CLEAN = JSON.stringify({tag: 'v1.0.0', commit: 'abc', dirty: false});
 // Build A and build B share most names; the hashed CSS and one asset differ.
 const BUILD_A: Record<string, string> = {
   'version.json': CLEAN,
-  'manifest.xml': '<manifest>A</manifest>',
+  'manifest.xml': '<Icon DefaultValue="https://cdn-msoffice.glassnode.com/msexcel/assets/icon-32.png"/>A',
+  'assets/icon-32.png': 'A',
   'taskpane.html': `<link href="aaa111.css"><script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script><script src="polyfill.js"></script><script src="taskpane.js"></script><img src="assets/icon-16.png"><a href="#top">A</a>`,
   'functions.html': '<script src="functions.js?v=1"></script>A',
   'commands.html': '<script src="commands.js"></script>A',
@@ -34,7 +35,8 @@ const BUILD_A: Record<string, string> = {
 };
 const BUILD_B: Record<string, string> = {
   'version.json': JSON.stringify({tag: 'v1.0.1', commit: 'def', dirty: false}),
-  'manifest.xml': '<manifest>B</manifest>',
+  'manifest.xml': '<Icon DefaultValue="https://cdn-msoffice.glassnode.com/msexcel/assets/icon-32.png"/>B',
+  'assets/icon-32.png': 'B',
   'taskpane.html': `<link href="bbb222.css"><script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script><script src="polyfill.js"></script><script src="taskpane.js"></script><img src="assets/icon-16.png"><a href="#top">B</a>`,
   'functions.html': '<script src="functions.js?v=1"></script>B',
   'commands.html': '<script src="commands.js"></script>B',
@@ -218,6 +220,15 @@ describeUnix('deploy.sh', () => {
     expect(calls()).toEqual([]);
   });
 
+  it('refuses a build missing a file manifest.xml points to', () => {
+    const noIcon = {...BUILD_B};
+    delete noIcon['assets/icon-32.png'];
+    const r = deploy(noIcon);
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('manifest.xml refers to assets/icon-32.png');
+    expect(calls()).toEqual([]);
+  });
+
   it('refuses a build with a wildcard in a file name', () => {
     const r = deploy({...BUILD_B, 'assets/[x].png': 'B'});
     expect(r.status).not.toBe(0);
@@ -238,6 +249,9 @@ describeUnix('deploy.sh', () => {
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('nothing was removed');
     expect(live()).toContain('aaa111.css');
+    // The pages weren't uploaded: the live page still refers to the CSS that is there.
+    expect(liveFile('taskpane.html')).toBe(BUILD_A['taskpane.html']);
+    expect(calls().some(l => l.includes('cp dist/taskpane.html'))).toBe(false);
     expect(calls().some(l => l.includes('rm '))).toBe(false);
   });
 
