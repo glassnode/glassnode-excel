@@ -1,4 +1,4 @@
-import {GlassnodeAPI} from 'glassnode-api';
+import {GlassnodeAbortError, GlassnodeAPI} from 'glassnode-api';
 import {getApiUrl} from './utils';
 
 /** Query parameter that tells the API this request comes from the add-in. */
@@ -72,22 +72,127 @@ async function timedFetch(input: string | URL | Request, init?: RequestInit): Pr
 }
 
 /**
+ * After a 429 every request waits until the pause ends, so the whole workbook backs off together
+ * instead of each call retrying on its own within a few seconds. The pause is the server's
+ * Retry-After (or x-rate-limit-reset), when the response lets the add-in read it, between 1 s and
+ * `maxDelay`. Otherwise it is exponential backoff with jitter: half to all of `baseDelay`, doubling
+ * with each pause in a row, up to `maxDelay`. After `maxPauses` pauses in a row with no successful
+ * response the limit isn't lifting (for example a used-up quota): requests stop waiting and fail as
+ * before, until a request succeeds or the key changes. Tests lower the delays.
+ */
+export const rateLimitSettings = {baseDelay: 15_000, maxDelay: 30_000, maxPauses: 6};
+
+let pausedUntil = 0;
+/** Pauses in a row with no successful response in between. */
+let pauseCount = 0;
+/** Bumped by each new pause, so a 429 to a request sent before it doesn't start another. */
+let pauseEpoch = 0;
+const wakeups = new Set<() => void>();
+
+/** Seconds from a header, or undefined when it is absent or not a number. */
+function headerSeconds(headers: Headers | undefined, name: string): number | undefined {
+  const raw = headers?.get?.(name);
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000;
+  if (name === 'retry-after') {
+    const date = Date.parse(raw);
+    if (!Number.isNaN(date)) return Math.max(0, date - Date.now());
+  }
+  return undefined;
+}
+
+function pauseLength(headers: Headers | undefined): number {
+  const {baseDelay, maxDelay} = rateLimitSettings;
+  const server = headerSeconds(headers, 'retry-after') ?? headerSeconds(headers, 'x-rate-limit-reset');
+  if (server !== undefined) return Math.min(Math.max(server, 1000), maxDelay);
+  const delay = Math.min(baseDelay * 2 ** (pauseCount - 1), maxDelay);
+  return Math.round(delay / 2 + (Math.random() * delay) / 2);
+}
+
+/** Resolves at `until`, or earlier when a key change ends the pause. */
+function sleepUntil(until: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    const wake = () => {
+      clearTimeout(timer);
+      wakeups.delete(wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, Math.max(0, until - Date.now()));
+    wakeups.add(wake);
+  });
+}
+
+function noteResponse(response: Response, sentEpoch: number): void {
+  if (response.status === 429) {
+    // A pause that started after this request was sent already covers it
+    if (sentEpoch !== pauseEpoch || pauseCount >= rateLimitSettings.maxPauses) return;
+    pauseCount += 1;
+    pauseEpoch += 1;
+    pausedUntil = Math.max(pausedUntil, Date.now() + pauseLength(response.headers));
+  } else if (response.ok) {
+    pauseCount = 0;
+  }
+}
+
+/** Ends any pause: the rate limit belongs to the key, so a new key starts afresh. */
+function resetRateLimit(): void {
+  pausedUntil = 0;
+  pauseCount = 0;
+  pauseEpoch += 1;
+  Array.from(wakeups).forEach(wake => wake());
+}
+
+/**
  * The client has no option for a `source` parameter, so it goes in here: every request URL gets
  * `source=excel-add-in` appended. Only the URL and the abort signal change: any headers and
  * redirect mode go to fetch as the client built them (with the key in the query, it sets none).
  * `fetch` is looked up on each call so a replaced global fetch is picked up.
+ *
+ * Each request first waits out a rate-limit pause, if one is running, for at most `maxDelay`.
+ * `owner` is the key generation of the client that sends it: once the key has changed, the
+ * request isn't sent (a retry would carry the old key) and its response doesn't touch the pause.
  */
-export function fetchWithSource(url: string | URL | Request, init?: RequestInit): Promise<Response> {
-  if (typeof url !== 'string') {
-    return timedFetch(url, init);
+export async function fetchWithSource(url: string | URL | Request, init?: RequestInit, owner = generation): Promise<Response> {
+  const deadline = Date.now() + rateLimitSettings.maxDelay;
+  // Checked again after each wait, right before sending: another response may have started a pause
+  while (owner === generation && Date.now() < Math.min(pausedUntil, deadline)) {
+    await sleepUntil(Math.min(pausedUntil, deadline));
   }
-  // The client builds `endpoint?query`, with an empty query when there are no parameters
-  const separator = url.endsWith('?') ? '' : url.includes('?') ? '&' : '?';
-  return timedFetch(url + separator + SOURCE_PARAM, init);
+  // The client passes this error on without retrying it, so the call frees its slot
+  if (owner !== generation) throw new ApiKeyChangedError();
+  const sentEpoch = pauseEpoch;
+  let target = url;
+  if (typeof url === 'string') {
+    // The client builds `endpoint?query`, with an empty query when there are no parameters
+    const separator = url.endsWith('?') ? '' : url.includes('?') ? '&' : '?';
+    target = url + separator + SOURCE_PARAM;
+  }
+  const response = await timedFetch(target, init);
+  if (owner === generation) noteResponse(response, sentEpoch);
+  return response.status === 429 ? withoutRetryAfter(response) : response;
+}
+
+/**
+ * The response without its Retry-After header. On a 429 the pause above does the waiting, so the
+ * client's own wait before its retry stays short (at most 1-2 s) and a call fails fast once the
+ * pauses stop. Other statuses keep the header: the client still honours it on a 5xx.
+ */
+function withoutRetryAfter(response: Response): Response {
+  return {
+    ok: response.ok,
+    status: response.status,
+    statusText: response.statusText,
+    url: response.url,
+    headers: {get: (name: string) => (name.toLowerCase() === 'retry-after' ? null : (response.headers?.get?.(name) ?? null))},
+    json: () => response.json(),
+    text: () => response.text(),
+  } as unknown as Response;
 }
 
 let client: GlassnodeAPI | null = null;
 let clientKey: string | null = null;
+let clientGeneration = -1;
 
 /**
  * The client for this API key. The key goes in the `api_key` query parameter, not the X-Api-Key
@@ -97,17 +202,22 @@ let clientKey: string | null = null;
  * error messages.
  */
 export function getClient(apiKey: string): GlassnodeAPI {
-  if (client === null || clientKey !== apiKey) {
+  // A new generation gets a new client even for the same key (A, then B, then A again), since
+  // the client's requests carry the generation they belong to. Called from a cached() load,
+  // which runs only while its key's generation is current.
+  if (client === null || clientKey !== apiKey || clientGeneration !== generation) {
+    const owner = generation;
     client = new GlassnodeAPI({
       apiKey,
       apiKeyLocation: 'query',
       // Must be absolute: the dev proxy path is resolved against the page origin
       apiUrl: getApiUrl(),
-      fetch: fetchWithSource,
+      fetch: (url, init) => fetchWithSource(url, init, owner),
       maxRetries: clientSettings.maxRetries,
       retryDelay: clientSettings.retryDelay,
     });
     clientKey = apiKey;
+    clientGeneration = owner;
   }
   return client;
 }
@@ -141,8 +251,11 @@ async function limited<T>(task: () => Promise<T>): Promise<T> {
 const pending = new Map<string, Promise<unknown>>();
 const results = new Map<string, {value: unknown; expires: number}>();
 
-/** The key was changed or removed while this call waited or ran: its result is not shown. */
-export class ApiKeyChangedError extends Error {
+/**
+ * The key was changed or removed while this call waited or ran: its result is not shown. A
+ * GlassnodeAbortError, so the client passes it on unchanged instead of retrying it.
+ */
+export class ApiKeyChangedError extends GlassnodeAbortError {
   constructor() {
     super('The API key changed while the request was running');
     this.name = 'ApiKeyChangedError';
@@ -215,6 +328,7 @@ export function cachePrefixFor(apiKey: string): string {
     generation += 1;
     pending.clear();
     results.clear();
+    resetRateLimit();
   }
   currentKey = apiKey;
   return `g${generation}:`;
@@ -237,6 +351,7 @@ export function forgetApiKey(): void {
   client = null;
   clientKey = null;
   currentKey = null;
+  resetRateLimit();
 }
 
 /** Drops all cached responses, the client and the key state. For tests. */
@@ -247,4 +362,5 @@ export function resetApi(): void {
   clientKey = null;
   currentKey = null;
   generation = 0;
+  resetRateLimit();
 }
