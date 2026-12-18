@@ -19,10 +19,12 @@ const officeRuntimeMock = {
 // Mock global fetch
 global.fetch = jest.fn();
 
-// Setup localStorage mock
-Object.defineProperty(window, 'localStorage', {
-  value: localStorageMock,
-});
+// Setup localStorage mock (not in tests that run in the node environment)
+if (typeof window !== 'undefined') {
+  Object.defineProperty(window, 'localStorage', {
+    value: localStorageMock,
+  });
+}
 
 // Setup OfficeRuntime mock
 Object.defineProperty(global, 'OfficeRuntime', {

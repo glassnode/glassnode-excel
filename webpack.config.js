@@ -47,6 +47,31 @@ class VersionFilePlugin {
   }
 }
 
+// Each page's Content-Security-Policy <meta> tag (src/**/*.html) is the production policy. The dev
+// build adds the dev server's live-reload websocket to connect-src; the API proxy (/api/glassnode)
+// and hot updates are same-origin, so 'self' already covers them.
+function addDevConnectSources(html, port) {
+  const updated = html.replace(/(connect-src 'self')/, `$1 wss://localhost:${port}`);
+  if (updated === html) {
+    throw new Error("Content-Security-Policy with connect-src 'self' not found in an HTML page");
+  }
+  return updated;
+}
+
+class DevContentSecurityPolicyPlugin {
+  constructor(port) {
+    this.port = port;
+  }
+  apply(compiler) {
+    compiler.hooks.compilation.tap("DevContentSecurityPolicyPlugin", (compilation) => {
+      HtmlWebpackPlugin.getHooks(compilation).beforeEmit.tap("DevContentSecurityPolicyPlugin", (data) => {
+        data.html = addDevConnectSources(data.html, this.port);
+        return data;
+      });
+    });
+  }
+}
+
 async function getHttpsOptions() {
   const httpsOptions = await devCerts.getHttpsServerOptions();
   return { ca: httpsOptions.ca, key: httpsOptions.key, cert: httpsOptions.cert };
@@ -54,6 +79,7 @@ async function getHttpsOptions() {
 
 module.exports = async (env, options) => {
   const dev = options.mode === "development";
+  const devServerPort = process.env.npm_package_config_dev_server_port || 3000;
   const config = {
     devtool: "source-map",
     entry: {
@@ -131,6 +157,7 @@ module.exports = async (env, options) => {
         template: "./src/commands/commands.html",
         chunks: ["polyfill", "commands"],
       }),
+      ...(dev ? [new DevContentSecurityPolicyPlugin(devServerPort)] : []),
     ],
     watchOptions: {
       ignored: ['**/dist'],
@@ -149,7 +176,7 @@ module.exports = async (env, options) => {
         type: "https",
         options: env.WEBPACK_BUILD || options.https !== undefined ? options.https : await getHttpsOptions(),
       },
-      port: process.env.npm_package_config_dev_server_port || 3000,
+      port: devServerPort,
       proxy: [
         {
           context: ['/api/glassnode'],
@@ -184,3 +211,5 @@ module.exports = async (env, options) => {
 
   return config;
 };
+
+module.exports.addDevConnectSources = addDevConnectSources;

@@ -7,6 +7,18 @@ serves the build of that tag. Security fixes are listed under **Security**.
 A change to the hosts the add-in connects to, the data it sends, or what it reads from the
 workbook is announced here as an **Upcoming** entry at least 15 days before it is deployed.
 
+## Unreleased
+
+### Security
+
+- Each of the add-in's pages (task pane, functions, ribbon commands) sets a Content Security
+  Policy. A page can load scripts only from the add-in's own host and Microsoft's Office.js
+  host, can't run inline scripts or `eval`, and can connect only to the hosts it already uses
+  (the functions page to `api.glassnode.com`; Office.js to Microsoft). It adds no host and
+  changes nothing the add-in sends.
+- The manifest keeps the `ReadWriteDocument` permission: Excel requires it for custom
+  functions, which can return `#BUSY!` with less. The add-in still reads no workbook content.
+
 ## 0.3.0 (2026-12-17)
 
 ### Changed
