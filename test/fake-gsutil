@@ -1,0 +1,82 @@
+#!/bin/bash
+# Stub of the gsutil commands deploy.sh uses, backed by a local directory, for
+# src/deploy.test.ts. gs://<bucket>/<name> is the file $FAKE_GCS_ROOT/<bucket>/<name>.
+# Each call is appended to $FAKE_GSUTIL_LOG. A cp or rm whose source or destination
+# ends with $FAKE_GSUTIL_FAIL_ON fails; a cp to a name ending with $FAKE_GSUTIL_DROP
+# reports success but stores nothing, and one to a name ending with $FAKE_GSUTIL_MISPLACE
+# stores it under <name>_misplaced instead; FAKE_GSUTIL_FAIL_LS=1 makes ls fail and
+# FAKE_GSUTIL_FAIL_SETMETA=1 makes setmeta fail.
+set -euo pipefail
+: "${FAKE_GCS_ROOT:?}" "${FAKE_GSUTIL_LOG:?}"
+
+echo "$*" >> "$FAKE_GSUTIL_LOG"
+
+to_path() {
+  case "$1" in
+    gs://*) echo "$FAKE_GCS_ROOT/${1#gs://}" ;;
+    *) echo "fake-gsutil: not a gs:// URL: $1" >&2; exit 2 ;;
+  esac
+}
+fails() { [ -n "${FAKE_GSUTIL_FAIL_ON:-}" ] && [[ "$1" == *"$FAKE_GSUTIL_FAIL_ON" ]]; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) shift ;;
+    -h) shift 2 ;;
+    *) break ;;
+  esac
+done
+cmd="$1"; shift
+
+case "$cmd" in
+  cp)
+    [ $# -eq 2 ] || { echo "fake-gsutil: cp takes SRC DST" >&2; exit 2; }
+    if fails "$1" || fails "$2"; then echo "fake-gsutil: simulated failure: $2" >&2; exit 1; fi
+    if [ -n "${FAKE_GSUTIL_DROP:-}" ] && [[ "$2" == *"$FAKE_GSUTIL_DROP" ]]; then exit 0; fi
+    dst="$(to_path "$2")"
+    if [ -n "${FAKE_GSUTIL_MISPLACE:-}" ] && [[ "$2" == *"$FAKE_GSUTIL_MISPLACE" ]]; then
+      dst="${dst}_misplaced"
+    fi
+    mkdir -p "$(dirname "$dst")"
+    cp "$1" "$dst"
+    ;;
+  setmeta)
+    [ "${FAKE_GSUTIL_FAIL_SETMETA:-}" = "1" ] && { echo "fake-gsutil: simulated setmeta failure" >&2; exit 1; }
+    [ "$1" = "-h" ] && shift 2
+    [ -f "$(to_path "$1")" ] || { echo "fake-gsutil: No URLs matched: $1" >&2; exit 1; }
+    ;;
+  ls)
+    # Only "ls -L <prefix>/**", printed like gsutil: a "<url>:" line per object, then
+    # indented fields including "Hash (md5):" (base64), then a TOTAL line.
+    [ "$1" = "-L" ] || { echo "fake-gsutil: only ls -L is stubbed" >&2; exit 2; }
+    url="$2"
+    [ "${FAKE_GSUTIL_FAIL_LS:-}" = "1" ] && { echo "fake-gsutil: simulated ls failure" >&2; exit 1; }
+    case "$url" in */\*\*) ;; *) echo "fake-gsutil: only ls -L <prefix>/** is stubbed" >&2; exit 2 ;; esac
+    base="${url%\*\*}"
+    dir="$(to_path "$base")"
+    n=0
+    if [ -d "$dir" ]; then
+      while IFS= read -r rel; do
+        printf '%s%s:\n' "$base" "$rel"
+        printf '    Content-Length:         %s\n' "$(wc -c < "$dir/$rel" | tr -d ' ')"
+        printf '    Hash (crc32c):          AAAAAA==\n'
+        printf '    Hash (md5):             %s\n' "$(openssl dgst -md5 -binary "$dir/$rel" | base64)"
+        n=$((n + 1))
+      done < <(cd "$dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+    fi
+    if [ "$n" -eq 0 ]; then
+      echo "CommandException: One or more URLs matched no objects." >&2; exit 1
+    fi
+    echo "TOTAL: $n objects"
+    ;;
+  rm)
+    [ "$1" = "-I" ] || { echo "fake-gsutil: only rm -I is stubbed" >&2; exit 2; }
+    while IFS= read -r url; do
+      if fails "$url"; then echo "fake-gsutil: simulated failure: $url" >&2; exit 1; fi
+      f="$(to_path "$url")"
+      [ -f "$f" ] || { echo "fake-gsutil: No URLs matched: $url" >&2; exit 1; }
+      rm "$f"
+    done
+    ;;
+  *) echo "fake-gsutil: unsupported command $cmd" >&2; exit 2 ;;
+esac

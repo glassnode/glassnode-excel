@@ -9,6 +9,13 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
 
 ## Unreleased
 
+### Changed
+
+- A release no longer empties the add-in's CDN folder: `deploy.sh` uploads the new build
+  before it removes the files the build no longer has, removes nothing if an upload fails,
+  and refuses an incomplete build. It only touches files in the add-in's CDN folder.
+  (Maintainers only; no change to the add-in.)
+
 ### Security
 
 - Each of the add-in's pages (task pane, functions, ribbon commands) sets a Content Security

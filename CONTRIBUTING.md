@@ -136,9 +136,17 @@ No tag, no deploy: the CDN serves only a build of a `v<version>` tag on `main`.
 5. A Glassnode maintainer deploys `dist` to the CDN with
    `CDN_BUCKET_PATH="gs://<bucket>/msexcel" ./deploy.sh`. The bucket path isn't in the
    repo; maintainers have it. The script refuses a build that isn't a clean tag build
-   (`dist/version.json`). The CDN caches for up
-   to an hour. Afterwards `https://cdn-msoffice.glassnode.com/msexcel/version.json` shows
-   the tag.
+   (`dist/version.json`) or misses a page, a script or a file the manifest refers to (it
+   doesn't parse the pages: step 4 tests them). It uploads the new build over the live one
+   (assets and scripts, then the pages, then `manifest.xml` and `version.json`), checks
+   after each step that every file arrived with the right content (MD5), and only then
+   removes the files the new build no longer has, so the folder is never emptied. If an
+   upload or check fails it stops before removing anything, possibly with old and new files
+   mixed: fix the cause and run it again. If removing fails part-way, running it again removes the rest.
+   It touches only objects under `CDN_BUCKET_PATH`; run one deploy at a time. Pages cached
+   before the deploy may still ask for a removed stylesheet for up to an hour, as before.
+   The CDN caches for up to an hour. Afterwards
+   `https://cdn-msoffice.glassnode.com/msexcel/version.json` shows the tag.
 6. Create the GitHub Release for the tag, with the `CHANGELOG.md` section as its notes.
 7. Only when `manifest.xml` changed: submit the new manifest in Microsoft Partner Center.
    Microsoft reviews it before users get it.
