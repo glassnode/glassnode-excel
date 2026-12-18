@@ -6,10 +6,9 @@ const SOURCE_PARAM = 'source=excel-add-in';
 
 /**
  * Client settings. Tests lower the delays; the add-in never changes these. `requestTimeout` is per
- * attempt (each retry gets its own), in ms. `maxRetryDelay` caps the client's own wait before a
- * retry, a Retry-After included: the rate-limit pause below does the long waiting.
+ * attempt (each retry gets its own), in ms.
  */
-export const clientSettings = {maxRetries: 2, retryDelay: 1000, maxRetryDelay: 2000, requestTimeout: 30_000};
+export const clientSettings = {maxRetries: 2, retryDelay: 1000, requestTimeout: 30_000};
 
 /** At most this many responses stay cached; the oldest finished ones are dropped first. */
 const MAX_CACHE_ENTRIES = 500;
@@ -171,7 +170,24 @@ export async function fetchWithSource(url: string | URL | Request, init?: Reques
   }
   const response = await timedFetch(target, init);
   if (owner === generation) noteResponse(response, sentEpoch);
-  return response;
+  return response.status === 429 ? withoutRetryAfter(response) : response;
+}
+
+/**
+ * The response without its Retry-After header. On a 429 the pause above does the waiting, so the
+ * client's own wait before its retry stays short (at most 1-2 s) and a call fails fast once the
+ * pauses stop. Other statuses keep the header: the client still honours it on a 5xx.
+ */
+function withoutRetryAfter(response: Response): Response {
+  return {
+    ok: response.ok,
+    status: response.status,
+    statusText: response.statusText,
+    url: response.url,
+    headers: {get: (name: string) => (name.toLowerCase() === 'retry-after' ? null : (response.headers?.get?.(name) ?? null))},
+    json: () => response.json(),
+    text: () => response.text(),
+  } as unknown as Response;
 }
 
 let client: GlassnodeAPI | null = null;
@@ -199,7 +215,6 @@ export function getClient(apiKey: string): GlassnodeAPI {
       fetch: (url, init) => fetchWithSource(url, init, owner),
       maxRetries: clientSettings.maxRetries,
       retryDelay: clientSettings.retryDelay,
-      maxRetryDelay: clientSettings.maxRetryDelay,
     });
     clientKey = apiKey;
     clientGeneration = owner;

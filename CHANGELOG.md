@@ -20,8 +20,9 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
   seconds. The pause follows the API's `Retry-After` or `x-rate-limit-reset` when Excel
   lets the add-in read it; otherwise it starts at 7.5-15 s and doubles, up to 30 s. A
   waiting request keeps its place among the 6 that run at once. After 6 pauses in a row
-  with no successful response, cells show the 429 error at once again until a request
-  succeeds. Changing the API key ends the pause.
+  with no successful response, the pauses stop, so cells show the 429 error after their
+  three quick attempts, as in 0.3.0, until a request succeeds. Changing the API key ends
+  the pause.
 
 ### Security
 

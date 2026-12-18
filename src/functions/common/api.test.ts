@@ -591,8 +591,8 @@ describe('rate limit (429)', () => {
 
     const before = sentAt.length;
     const next = metric(2);
-    // The client's own wait before a retry is capped at 2 s, Retry-After included
-    await jest.advanceTimersByTimeAsync(4_100);
+    // The client doesn't see Retry-After on a 429: its own waits before retrying stay under 3 s
+    await jest.advanceTimersByTimeAsync(3_100);
 
     expect(await next).toEqual(RATE_LIMITED);
     expect(sentAt.length - before).toBe(3);
@@ -637,6 +637,34 @@ describe('rate limit (429)', () => {
     const sentB = sentAt.filter((_, i) => keysSent[i] === 'key-b');
     // 7.5 s, then 15 s: key A's success at 5 s didn't restart the backoff
     expect(sentB[2] - sentB[1]).toBeGreaterThanOrEqual(15_000);
+  });
+
+  it('still lets the client honour Retry-After on a 5xx', async () => {
+    replies = [{status: 503, headers: {'retry-after': '10'}}, {status: 200}];
+    const call = metric();
+
+    await jest.advanceTimersByTimeAsync(9_990);
+    expect(sentAt).toHaveLength(1);
+    await jest.advanceTimersByTimeAsync(20);
+
+    expect(await call).toEqual([[7]]);
+    expect(sentAt[1]).toBeGreaterThanOrEqual(10_000);
+  });
+
+  it('sends a request once it has waited maxDelay, even if the pause runs longer', async () => {
+    replies = [{status: 429, headers: {'retry-after': '30'}}, {status: 200}];
+    const first = metric(1);
+    await jest.advanceTimersByTimeAsync(10);
+    // A request that starts waiting now may wait at most 5 s, though the pause has 30 s to go
+    rateLimitSettings.maxDelay = 5_000;
+    const second = metric(2);
+
+    await jest.advanceTimersByTimeAsync(5_000);
+
+    expect(await second).toEqual([[7]]);
+    expect(sentAt[sentAt.length - 1]).toBeLessThan(5_100);
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect(await first).toEqual([[7]]);
   });
 
   it('logs nothing while it waits', async () => {
