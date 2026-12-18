@@ -6,12 +6,13 @@
 #   CDN_BUCKET_PATH="gs://<bucket>/msexcel" ./deploy.sh
 #
 # The new build is uploaded over the live one before any file that is no longer part of it
-# is removed, so a release doesn't empty the folder. Uploads go in three steps, each
-# checked before the next, so a page never refers to a file that isn't there yet: assets
-# and scripts, then the HTML pages and functions.json, then manifest.xml and version.json.
-# If an upload, a check, the metadata step or the listing fails, the script stops before
-# removing anything (the folder may then mix old and new files: run it again).
-# It only ever touches objects under CDN_BUCKET_PATH/. One deploy at a time.
+# is removed, so a release doesn't empty the folder. Uploads go in three steps: assets and
+# scripts, then the HTML pages and functions.json, then manifest.xml and version.json.
+# After each step the folder is listed and every uploaded object's MD5 must match the
+# local file before the next step, so a page is not published before what it loads.
+# If anything fails, the script stops before removing anything (the folder may then mix
+# old and new files: run it again). It only ever touches objects under CDN_BUCKET_PATH/.
+# One deploy at a time.
 # src/deploy.test.ts runs it against a stub gsutil and a local directory.
 set -euo pipefail
 
@@ -40,35 +41,55 @@ fi
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# Plain names only: gsutil expands wildcards (* ? [ ]) in object names, also in rm -I.
+# Plain names only: gsutil expands wildcards (* ? [ ]) in object names, also in rm -I, and
+# the lists below are one name per line.
 SAFE_NAME='^[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$'
 
-# Files of the new build, relative to dist/, sorted.
-(cd dist && find . -type f | sed 's|^\./||') | LC_ALL=C sort > "$WORK/local"
-while IFS= read -r rel; do
+# The build: regular files only, each name checked before it goes into the list.
+if [ -n "$(cd dist && find . ! -type f ! -type d -print -quit)" ]; then
+  echo "dist holds something that is not a file or folder (a symlink?): rebuild it" >&2; exit 1
+fi
+: > "$WORK/local"
+while IFS= read -r -d '' rel; do
+  rel="${rel#./}"
   if ! [[ "$rel" =~ $SAFE_NAME ]]; then
     echo "dist has a file name the script won't upload: $rel" >&2; exit 1
   fi
-done < "$WORK/local"
-
-# A build with a missing page, script or referenced file would replace a working one.
-# Checked against the exact list of files that get uploaded (case-sensitive, no symlinks).
+  printf '%s\n' "$rel" >> "$WORK/local"
+done < <(cd dist && find . -type f -print0)
+LC_ALL=C sort -o "$WORK/local" "$WORK/local"
 in_build() { LC_ALL=C grep -Fxq -- "$1" "$WORK/local"; }
+
+# A build missing a page, a script or a file a page or the manifest refers to would
+# replace a working one. Pages must use only src="..." / href="..." (as webpack writes
+# them), so every reference is seen; inline CSS url() references are not checked.
 for rel in manifest.xml version.json taskpane.html taskpane.js functions.html functions.js \
   functions.json commands.html commands.js polyfill.js; do
   in_build "$rel" || { echo "dist/$rel is missing: build first (npm run build)" >&2; exit 1; }
 done
-# Files the pages load by relative URL, and files manifest.xml points to on the CDN.
-for page in dist/*.html; do
-  grep -oE '(src|href)="[^"]*"' "$page" | sed -E 's/^(src|href)="//; s/"$//; s/[?#].*$//' \
-    | { grep -vE '^$|^[A-Za-z][A-Za-z0-9+.-]*:|^//' || true; } | while IFS= read -r ref; do
-      in_build "$ref" || { echo "$page refers to $ref, which is not in dist" >&2; exit 1; }
-    done
-done
-grep -oE 'https://cdn-msoffice\.glassnode\.com/[^/"]+/[^"?#]+' dist/manifest.xml \
-  | sed -E 's|^https://[^/]+/[^/]+/||' | while IFS= read -r ref; do
-    in_build "$ref" || { echo "dist/manifest.xml refers to $ref, which is not in dist" >&2; exit 1; }
-  done
+check_ref() {
+  in_build "$2" || { echo "$1 refers to $2, which is not in dist" >&2; exit 1; }
+}
+while IFS= read -r page; do
+  all="$({ grep -oiE '(src|href)[[:space:]]*=' "dist/$page" || [ $? -eq 1 ]; } | wc -l)"
+  plain="$({ grep -oE '(src|href)="[^"]*"' "dist/$page" || [ $? -eq 1 ]; } | wc -l)"
+  if [ "$all" -ne "$plain" ]; then
+    echo "dist/$page has a src/href the script can't check (not src=\"...\"): rebuild it" >&2; exit 1
+  fi
+  { grep -oE '(src|href)="[^"]*"' "dist/$page" || [ $? -eq 1 ]; } \
+    | sed -E 's/^(src|href)="//; s/"$//; s/[?#].*$//' \
+    | { grep -vE '^$|^[A-Za-z][A-Za-z0-9+.-]*:|^//' || [ $? -eq 1 ]; } \
+    | while IFS= read -r ref; do check_ref "dist/$page" "$ref"; done
+done < <(grep -E '\.html$' "$WORK/local")
+{ grep -oE 'https://cdn-msoffice\.glassnode\.com/[^/"]+/[^"?#<]+' dist/manifest.xml || [ $? -eq 1 ]; } \
+  | sed -E 's|^https://[^/]+/[^/]+/||' \
+  | while IFS= read -r ref; do check_ref dist/manifest.xml "$ref"; done
+
+# MD5 (base64, as GCS reports it) of each file: "name<TAB>md5", sorted.
+: > "$WORK/local.md5"
+while IFS= read -r rel; do
+  printf '%s\t%s\n' "$rel" "$(openssl dgst -md5 -binary "dist/$rel" | base64)" >> "$WORK/local.md5"
+done < "$WORK/local"
 
 # Upload order: everything a page loads, then the pages, then what points at the pages.
 : > "$WORK/assets"; : > "$WORK/pages"; : > "$WORK/entry"
@@ -92,18 +113,21 @@ upload() {
   done < "$1"
 }
 
-# Writes the names of the objects under PREFIX, relative to it and sorted, to $WORK/remote.rel.
+# Lists the objects under PREFIX into $WORK/remote.md5 as "name<TAB>md5" (md5 "-" if GCS
+# reports none), sorted. Stops on an object outside PREFIX or with an odd name.
 list_remote() {
-  local url rel
-  if ! gsutil ls "${PREFIX}**" > "$WORK/remote" 2> "$WORK/ls.err"; then
+  if ! gsutil ls -L "${PREFIX}**" > "$WORK/remote" 2> "$WORK/ls.err"; then
     # gsutil fails when nothing matches; after an upload that only happens on an error.
     cat "$WORK/ls.err" >&2
     echo "Could not list $BUCKET_PATH; nothing was removed." >&2
     exit 1
   fi
-  : > "$WORK/remote.rel"
-  while IFS= read -r url; do
-    [ -n "$url" ] || continue
+  awk '/^gs:\/\/.*:$/ { if (url != "") print url "\t" md5; url = substr($0, 1, length($0) - 1); md5 = "-"; next }
+       /^[[:space:]]+Hash \(md5\):/ { md5 = $NF }
+       END { if (url != "") print url "\t" md5 }' "$WORK/remote" > "$WORK/remote.url"
+  : > "$WORK/remote.md5"
+  local url md5 rel
+  while IFS=$'\t' read -r url md5; do
     case "$url" in
       "$PREFIX"*) ;;
       *) echo "Unexpected object outside $PREFIX: $url; nothing was removed." >&2; exit 1 ;;
@@ -116,20 +140,22 @@ list_remote() {
       echo "Remove or rename it by hand, then run the script again." >&2
       exit 1
     fi
-    printf '%s\n' "$rel" >> "$WORK/remote.rel"
-  done < "$WORK/remote"
-  LC_ALL=C sort -u "$WORK/remote.rel" -o "$WORK/remote.rel"
+    printf '%s\t%s\n' "$rel" "$md5" >> "$WORK/remote.md5"
+  done < "$WORK/remote.url"
+  LC_ALL=C sort -u -o "$WORK/remote.md5" "$WORK/remote.md5"
 }
 
-# Stops unless every file listed in $1 is now an object at its exact name. gsutil can put a
-# file under a name that is also a "folder" (name/...) somewhere else.
+# Stops unless every file listed in $1 is now an object at its exact name with the same
+# MD5 as the local file (an old object of the same name doesn't count).
 verify_uploaded() {
   list_remote
-  LC_ALL=C sort "$1" > "$WORK/expected"
-  LC_ALL=C comm -13 "$WORK/remote.rel" "$WORK/expected" > "$WORK/missing"
+  awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($1 in want)' "$1" "$WORK/local.md5" \
+    | LC_ALL=C sort > "$WORK/expected"
+  LC_ALL=C comm -13 "$WORK/remote.md5" "$WORK/expected" > "$WORK/missing"
   if [ -s "$WORK/missing" ]; then
-    cat "$WORK/missing" >&2
-    echo "These files are not in $BUCKET_PATH after the upload; stopped, nothing was removed." >&2
+    cut -f1 "$WORK/missing" >&2
+    echo "These files are not in $BUCKET_PATH with the right content after the upload;" \
+      "stopped, nothing was removed." >&2
     exit 1
   fi
 }
@@ -148,7 +174,7 @@ gsutil setmeta -h "Cache-Control:no-cache, max-age=0" "${PREFIX}functions.js"
 # Step 2: Remove the files that are no longer part of the build
 echo "Removing files in $BUCKET_PATH that are not in this build..."
 verify_uploaded "$WORK/local"
-LC_ALL=C comm -23 "$WORK/remote.rel" "$WORK/local" | sed "s|^|${PREFIX}|" > "$WORK/stale"
+cut -f1 "$WORK/remote.md5" | LC_ALL=C comm -23 - "$WORK/local" | sed "s|^|${PREFIX}|" > "$WORK/stale"
 
 if [ -s "$WORK/stale" ]; then
   cat "$WORK/stale"

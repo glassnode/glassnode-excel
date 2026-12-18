@@ -245,17 +245,50 @@ describeUnix('deploy.sh', () => {
       fs.symlinkSync(path.join(tmp, 'elsewhere.js'), path.join(dist, 'taskpane.js'));
     });
     expect(r.status).not.toBe(0);
-    expect(r.stderr).toContain('dist/taskpane.js is missing');
+    expect(r.stderr).toContain('not a file or folder');
     expect(calls()).toEqual([]);
   });
 
+  it('refuses a build with a newline in a file name', () => {
+    const r = deploy({...BUILD_B, 'taskpane.js\ncommands.js': 'B'});
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("won't upload");
+    expect(calls()).toEqual([]);
+  });
+
+  it.each([`<link href='ccc333.css'>`, '<link href=ccc333.css>', '<link HREF="ccc333.css">', '<link href = "ccc333.css">'])(
+    'refuses a page with a reference it cannot check: %s',
+    link => {
+      const r = deploy({...BUILD_B, 'taskpane.html': `${BUILD_B['taskpane.html']}${link}`});
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("can't check");
+      expect(calls()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ['silently dropped', 'FAKE_GSUTIL_DROP'],
+    ['stored under another name', 'FAKE_GSUTIL_MISPLACE'],
+  ])('keeps build A complete when the new page is %s and the old one is still there', (_how, mode) => {
+    deploy(BUILD_A);
+    const r = deploy(BUILD_B, {[mode]: 'taskpane.html'});
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('taskpane.html');
+    expect(r.stderr).toContain('nothing was removed');
+    expect(liveFile('taskpane.html')).toBe(BUILD_A['taskpane.html']);
+    for (const rel of Object.keys(BUILD_A)) expect(live()).toContain(rel);
+    expect(liveFile('aaa111.css')).toBe('A');
+    expect(calls().some(l => l.includes('cp dist/version.json') || l.includes('cp dist/manifest.xml'))).toBe(false);
+    expect(calls().some(l => l.includes('rm '))).toBe(false);
+  });
+
   it('publishes neither manifest.xml nor version.json when a page did not arrive', () => {
-    // Into an empty folder: a page that is already there from build A would pass the check.
+    deploy(BUILD_A);
     const r = deploy(BUILD_B, {FAKE_GSUTIL_DROP: 'functions.html'});
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('functions.html');
-    expect(live()).not.toContain('version.json');
-    expect(live()).not.toContain('manifest.xml');
+    expect(liveFile('version.json')).toBe(BUILD_A['version.json']);
+    expect(liveFile('manifest.xml')).toBe(BUILD_A['manifest.xml']);
     expect(calls().some(l => l.includes('cp dist/version.json') || l.includes('cp dist/manifest.xml'))).toBe(false);
     expect(calls().some(l => l.includes('rm '))).toBe(false);
   });

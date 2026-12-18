@@ -3,7 +3,8 @@
 # src/deploy.test.ts. gs://<bucket>/<name> is the file $FAKE_GCS_ROOT/<bucket>/<name>.
 # Each call is appended to $FAKE_GSUTIL_LOG. A cp or rm whose source or destination
 # ends with $FAKE_GSUTIL_FAIL_ON fails; a cp to a name ending with $FAKE_GSUTIL_DROP
-# reports success but stores nothing; FAKE_GSUTIL_FAIL_LS=1 makes ls fail and
+# reports success but stores nothing, and one to a name ending with $FAKE_GSUTIL_MISPLACE
+# stores it under <name>_misplaced instead; FAKE_GSUTIL_FAIL_LS=1 makes ls fail and
 # FAKE_GSUTIL_FAIL_SETMETA=1 makes setmeta fail.
 set -euo pipefail
 : "${FAKE_GCS_ROOT:?}" "${FAKE_GSUTIL_LOG:?}"
@@ -33,6 +34,9 @@ case "$cmd" in
     if fails "$1" || fails "$2"; then echo "fake-gsutil: simulated failure: $2" >&2; exit 1; fi
     if [ -n "${FAKE_GSUTIL_DROP:-}" ] && [[ "$2" == *"$FAKE_GSUTIL_DROP" ]]; then exit 0; fi
     dst="$(to_path "$2")"
+    if [ -n "${FAKE_GSUTIL_MISPLACE:-}" ] && [[ "$2" == *"$FAKE_GSUTIL_MISPLACE" ]]; then
+      dst="${dst}_misplaced"
+    fi
     mkdir -p "$(dirname "$dst")"
     cp "$1" "$dst"
     ;;
@@ -42,17 +46,28 @@ case "$cmd" in
     [ -f "$(to_path "$1")" ] || { echo "fake-gsutil: No URLs matched: $1" >&2; exit 1; }
     ;;
   ls)
-    url="$1"
+    # Only "ls -L <prefix>/**", printed like gsutil: a "<url>:" line per object, then
+    # indented fields including "Hash (md5):" (base64), then a TOTAL line.
+    [ "$1" = "-L" ] || { echo "fake-gsutil: only ls -L is stubbed" >&2; exit 2; }
+    url="$2"
     [ "${FAKE_GSUTIL_FAIL_LS:-}" = "1" ] && { echo "fake-gsutil: simulated ls failure" >&2; exit 1; }
-    case "$url" in */\*\*) ;; *) echo "fake-gsutil: only ls <prefix>/** is stubbed" >&2; exit 2 ;; esac
+    case "$url" in */\*\*) ;; *) echo "fake-gsutil: only ls -L <prefix>/** is stubbed" >&2; exit 2 ;; esac
     base="${url%\*\*}"
     dir="$(to_path "$base")"
-    out=""
-    if [ -d "$dir" ]; then out="$(cd "$dir" && find . -type f | sed "s|^\./|$base|")"; fi
-    if [ -z "$out" ]; then
+    n=0
+    if [ -d "$dir" ]; then
+      while IFS= read -r rel; do
+        printf '%s%s:\n' "$base" "$rel"
+        printf '    Content-Length:         %s\n' "$(wc -c < "$dir/$rel" | tr -d ' ')"
+        printf '    Hash (crc32c):          AAAAAA==\n'
+        printf '    Hash (md5):             %s\n' "$(openssl dgst -md5 -binary "$dir/$rel" | base64)"
+        n=$((n + 1))
+      done < <(cd "$dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+    fi
+    if [ "$n" -eq 0 ]; then
       echo "CommandException: One or more URLs matched no objects." >&2; exit 1
     fi
-    echo "$out"
+    echo "TOTAL: $n objects"
     ;;
   rm)
     [ "$1" = "-I" ] || { echo "fake-gsutil: only rm -I is stubbed" >&2; exit 2; }
