@@ -6,6 +6,8 @@
 
 <head>
     <meta charset="UTF-8" />
+    <!-- Content security policy: first in <head>, before any script. Hosts and why: CONTRIBUTING.md -> Content security policy -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://appsforoffice.microsoft.com; style-src 'self' 'unsafe-inline' https://res-1.cdn.office.net; font-src https://res-1.cdn.office.net; connect-src 'self' https://appsforoffice.microsoft.com https://*.pipe.aria.microsoft.com; frame-src https://appsforoffice.microsoft.com; object-src 'none'; base-uri 'none'" />
     <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Glassnode Add-In for Excel</title>

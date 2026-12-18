@@ -22,7 +22,10 @@ owner approves and merges it.
 
 - Run `deploy.sh` or write to the CDN bucket: a human deploys.
 - Change `<Version>`, `<AppDomains>`, the hosts or the permissions in `manifest.xml`
-  without a discussion first.
+  without a discussion first. `ReadWriteDocument` stays: custom functions require it.
+- Load a script, stylesheet or font from, or connect to, a host that isn't in the page's
+  `Content-Security-Policy` (CONTRIBUTING.md → Content security policy); adding one there
+  needs notice like any new host.
 - Put the API key anywhere but the `api_key` query parameter of requests to the API: not in
   a log line, an error message or the task pane, and never log a request URL.
 - Add a header to API requests, `X-Api-Key` included: on Windows desktop, custom functions
