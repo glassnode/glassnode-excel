@@ -7,6 +7,7 @@ import {execFileSync} from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import {JSDOM} from 'jsdom';
 
 const root = path.join(__dirname, '..');
 const read = (file: string) => fs.readFileSync(path.join(root, file), 'utf8');
@@ -35,10 +36,6 @@ const SOURCES: Record<string, string> = {
   'commands.html': 'src/commands/commands.html',
 };
 
-function cspMetas(html: string): string[] {
-  return [...html.matchAll(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]*)"/gi)].map(m => m[1]);
-}
-
 function directives(policy: string): Map<string, string[]> {
   return new Map(
     policy
@@ -59,35 +56,58 @@ function allows(sources: string[], url: string): boolean {
   });
 }
 
+const PAGE_ORIGIN = 'https://cdn-msoffice.glassnode.com/msexcel/';
+
 function checkPage(html: string, policy: string) {
-  // One policy, before any script or stylesheet: a <meta> policy covers only what loads after it
-  expect(cspMetas(html)).toEqual([policy]);
-  const head = html.slice(0, html.search(/<meta\s+http-equiv="Content-Security-Policy"/i));
-  expect(head).not.toMatch(/<script|<link/i);
+  const {document} = new JSDOM(html, {url: PAGE_ORIGIN}).window;
+
+  // One policy, in <head>, before any script or stylesheet: a <meta> policy is ignored outside
+  // <head> and covers only what loads after it
+  const metas = [...document.querySelectorAll('meta')].filter(m => (m.getAttribute('http-equiv') || '').toLowerCase() === 'content-security-policy');
+  expect(metas.map(m => m.getAttribute('content'))).toEqual([policy]);
+  const meta = metas[0];
+  expect(meta.parentElement).toBe(document.head);
+  for (const el of document.querySelectorAll('script, link, style, img, iframe')) {
+    expect(meta.compareDocumentPosition(el) & meta.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  }
 
   const d = directives(policy);
   expect(d.get('script-src')).not.toContain("'unsafe-inline'");
   expect(policy).not.toContain("'unsafe-eval'");
   expect(policy).not.toMatch(/(^|\s)(\*|https:|http:|data:|blob:)(\s|;|$)/);
 
-  // Every external script and stylesheet the page loads is allowed
-  for (const [, src] of html.matchAll(/<script[^>]*\ssrc="(https:[^"]+)"/gi)) {
-    expect(allows(d.get('script-src'), src)).toBe(true);
+  // Every script and stylesheet the page loads is allowed ('self' or a listed host)
+  const allowed = (sources: string[], ref: string) => {
+    const url = new URL(ref, PAGE_ORIGIN);
+    return url.origin === new URL(PAGE_ORIGIN).origin ? sources.includes("'self'") : allows(sources, url.href);
+  };
+  for (const script of document.querySelectorAll('script')) {
+    // No inline scripts: script-src doesn't allow them
+    expect(script.hasAttribute('src')).toBe(true);
+    expect(script.textContent.trim()).toBe('');
+    expect(allowed(d.get('script-src'), script.getAttribute('src'))).toBe(true);
   }
-  for (const [, href] of html.matchAll(/<link[^>]*\shref="(https:[^"]+)"/gi)) {
-    expect(allows(d.get('style-src') ?? d.get('default-src'), href)).toBe(true);
+  for (const link of document.querySelectorAll('link[rel~="stylesheet"]')) {
+    expect(allowed(d.get('style-src') ?? d.get('default-src'), link.getAttribute('href'))).toBe(true);
   }
-  // No inline scripts: script-src doesn't allow them
-  for (const [, attrs, body] of html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/gi)) {
-    expect(attrs).toMatch(/\ssrc=/);
-    expect(body.trim()).toBe('');
+  // No inline event handlers
+  for (const el of document.querySelectorAll('*')) {
+    expect(el.getAttributeNames().filter(n => /^on/i.test(n))).toEqual([]);
   }
-  expect(html).not.toMatch(/\son[a-z]+=/i);
 }
 
 describe('content security policy in the source pages', () => {
   it.each(Object.keys(SOURCES))('%s', page => {
     checkPage(read(SOURCES[page]), POLICIES[page]);
+  });
+
+  it('rejects a policy outside <head> or after a script', () => {
+    const page = read(SOURCES['commands.html']);
+    const meta = page.match(/<meta http-equiv="Content-Security-Policy"[^>]*>/)[0];
+    const inBody = page.replace(meta, '').replace('<body>', '<body>' + meta);
+    expect(() => checkPage(inBody, POLICIES['commands.html'])).toThrow();
+    const afterScript = page.replace(meta, '').replace('</head>', meta + '</head>');
+    expect(() => checkPage(afterScript, POLICIES['commands.html'])).toThrow();
   });
 
   it('only the functions page may call the API', () => {
@@ -112,13 +132,22 @@ describe('manifest permission', () => {
 
 describe('built pages', () => {
   // webpack runs in a child process: babel-loader can't load inside Jest's module system
-  function build(mode: 'production' | 'development'): string {
+  function build(mode: 'production' | 'development', port?: string): string {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'glassnode-excel-csp-'));
     const cli = path.join(root, 'node_modules/webpack-cli/bin/cli.js');
-    execFileSync(process.execPath, [cli, '--mode', mode, '--output-path', outDir, '--devtool', 'false'], {
-      cwd: root,
-      stdio: 'pipe',
-    });
+    const env = {...process.env};
+    delete env.npm_package_config_dev_server_port;
+    if (port) env.npm_package_config_dev_server_port = port;
+    try {
+      execFileSync(process.execPath, [cli, '--mode', mode, '--output-path', outDir, '--devtool', 'false'], {
+        cwd: root,
+        env,
+        stdio: 'pipe',
+      });
+    } catch (e) {
+      fs.rmSync(outDir, {recursive: true, force: true});
+      throw e;
+    }
     return outDir;
   }
 
@@ -134,17 +163,24 @@ describe('built pages', () => {
     }
   }, 120000);
 
-  it("development: adds the dev server's websocket to connect-src", () => {
-    const outDir = build('development');
-    try {
-      for (const page of Object.keys(POLICIES)) {
-        const expected = POLICIES[page].replace("connect-src 'self'", "connect-src 'self' wss://localhost:3000");
-        checkPage(fs.readFileSync(path.join(outDir, page), 'utf8'), expected);
+  it.each([
+    ['3000', undefined],
+    ['3443', '3443'],
+  ])(
+    "development: adds the dev server's websocket (port %s) to connect-src",
+    (expectedPort, port) => {
+      const outDir = build('development', port);
+      try {
+        for (const page of Object.keys(POLICIES)) {
+          const expected = POLICIES[page].replace("connect-src 'self'", `connect-src 'self' wss://localhost:${expectedPort}`);
+          checkPage(fs.readFileSync(path.join(outDir, page), 'utf8'), expected);
+        }
+      } finally {
+        fs.rmSync(outDir, {recursive: true, force: true});
       }
-    } finally {
-      fs.rmSync(outDir, {recursive: true, force: true});
-    }
-  }, 120000);
+    },
+    120000,
+  );
 
   it('the dev rewrite fails loudly on a page without the policy', () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
