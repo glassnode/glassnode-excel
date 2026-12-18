@@ -565,6 +565,80 @@ describe('rate limit (429)', () => {
     expect(keysSent).toEqual(['key-a', 'key-b']);
   });
 
+  it('does not let a 429 to a request sent before the pause extend it', async () => {
+    // The second request's 429 arrives 5 s later, during the pause the first one started
+    let n = 0;
+    mock.fetch.mockImplementation((async () => {
+      sentAt.push(Date.now() - t0);
+      n += 1;
+      if (n === 2) await new Promise(resolve => setTimeout(resolve, 5_000));
+      return reply(n <= 2 ? 429 : 200);
+    }) as any);
+    const calls = [metric(1), metric(2)];
+
+    await jest.advanceTimersByTimeAsync(8_000);
+
+    expect(await Promise.all(calls)).toEqual([[[7]], [[7]]]);
+    expect(sentAt.slice(2).every(at => at >= 7_500 && at < 7_510)).toBe(true);
+  });
+
+  it('fails fast after the last pause even when Retry-After is readable', async () => {
+    rateLimitSettings.maxPauses = 1;
+    replies = [{status: 429, headers: {'retry-after': '30'}}];
+    const first = metric(1);
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(await first).toEqual(RATE_LIMITED);
+
+    const before = sentAt.length;
+    const next = metric(2);
+    // The client's own wait before a retry is capped at 2 s, Retry-After included
+    await jest.advanceTimersByTimeAsync(4_100);
+
+    expect(await next).toEqual(RATE_LIMITED);
+    expect(sentAt.length - before).toBe(3);
+  });
+
+  it("sends no retry with the old key when the key changes during the client's retry wait", async () => {
+    clientSettings.retryDelay = 1_000;
+    (Math.random as jest.Mock).mockReturnValue(0.99);
+    replies = [{status: 500}, {status: 200}];
+    const old = metric(1);
+    await jest.advanceTimersByTimeAsync(500);
+
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue('key-b');
+    const otherKey = metric(2);
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    expect(await old).toEqual([['Error: the API key changed while loading. Recalculate to load the data again.']]);
+    expect(await otherKey).toEqual([[7]]);
+    expect(keysSent).toEqual(['key-a', 'key-b']);
+  });
+
+  it("does not let a late success for an old key reset the new key's backoff", async () => {
+    mock.fetch.mockImplementation((async (url: string) => {
+      const key = new URL(url, 'http://localhost').searchParams.get('api_key');
+      sentAt.push(Date.now() - t0);
+      keysSent.push(key ?? '');
+      if (key === 'key-a') {
+        await new Promise(resolve => setTimeout(resolve, 5_000));
+        return reply(200);
+      }
+      return reply(429);
+    }) as any);
+    const old = metric(1);
+    await jest.advanceTimersByTimeAsync(1_000);
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue('key-b');
+    const call = metric(2);
+
+    await jest.advanceTimersByTimeAsync(60_000);
+
+    await old;
+    expect(await call).toEqual(RATE_LIMITED);
+    const sentB = sentAt.filter((_, i) => keysSent[i] === 'key-b');
+    // 7.5 s, then 15 s: key A's success at 5 s didn't restart the backoff
+    expect(sentB[2] - sentB[1]).toBeGreaterThanOrEqual(15_000);
+  });
+
   it('logs nothing while it waits', async () => {
     const spies = (['log', 'warn', 'error'] as const).map(level => jest.spyOn(console, level).mockImplementation(() => {}));
     replies = [{status: 429}, {status: 200}];

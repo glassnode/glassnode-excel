@@ -6,9 +6,10 @@ const SOURCE_PARAM = 'source=excel-add-in';
 
 /**
  * Client settings. Tests lower the delays; the add-in never changes these. `requestTimeout` is per
- * attempt (each retry gets its own), in ms.
+ * attempt (each retry gets its own), in ms. `maxRetryDelay` caps the client's own wait before a
+ * retry, a Retry-After included: the rate-limit pause below does the long waiting.
  */
-export const clientSettings = {maxRetries: 2, retryDelay: 1000, requestTimeout: 30_000};
+export const clientSettings = {maxRetries: 2, retryDelay: 1000, maxRetryDelay: 2000, requestTimeout: 30_000};
 
 /** At most this many responses stay cached; the oldest finished ones are dropped first. */
 const MAX_CACHE_ENTRIES = 500;
@@ -110,22 +111,17 @@ function pauseLength(headers: Headers | undefined): number {
   return Math.round(delay / 2 + (Math.random() * delay) / 2);
 }
 
-/** Waits out the current pause. Ends early if the key changes, with ApiKeyChangedError. */
-async function waitForPause(): Promise<void> {
-  const startGeneration = generation;
-  while (generation === startGeneration && Date.now() < pausedUntil) {
-    await new Promise<void>(resolve => {
-      const wake = () => {
-        clearTimeout(timer);
-        wakeups.delete(wake);
-        resolve();
-      };
-      const timer = setTimeout(wake, pausedUntil - Date.now());
-      wakeups.add(wake);
-    });
-  }
-  // The client passes this error on without retrying it, so the call frees its slot
-  if (generation !== startGeneration) throw new ApiKeyChangedError();
+/** Resolves at `until`, or earlier when a key change ends the pause. */
+function sleepUntil(until: number): Promise<void> {
+  return new Promise<void>(resolve => {
+    const wake = () => {
+      clearTimeout(timer);
+      wakeups.delete(wake);
+      resolve();
+    };
+    const timer = setTimeout(wake, Math.max(0, until - Date.now()));
+    wakeups.add(wake);
+  });
 }
 
 function noteResponse(response: Response, sentEpoch: number): void {
@@ -152,11 +148,20 @@ function resetRateLimit(): void {
  * The client has no option for a `source` parameter, so it goes in here: every request URL gets
  * `source=excel-add-in` appended. Only the URL and the abort signal change: any headers and
  * redirect mode go to fetch as the client built them (with the key in the query, it sets none).
- * `fetch` is looked up on each call so a replaced global fetch is picked up. Each request first
- * waits out a rate-limit pause, if one is running.
+ * `fetch` is looked up on each call so a replaced global fetch is picked up.
+ *
+ * Each request first waits out a rate-limit pause, if one is running, for at most `maxDelay`.
+ * `owner` is the key generation of the client that sends it: once the key has changed, the
+ * request isn't sent (a retry would carry the old key) and its response doesn't touch the pause.
  */
-export async function fetchWithSource(url: string | URL | Request, init?: RequestInit): Promise<Response> {
-  await waitForPause();
+export async function fetchWithSource(url: string | URL | Request, init?: RequestInit, owner = generation): Promise<Response> {
+  const deadline = Date.now() + rateLimitSettings.maxDelay;
+  // Checked again after each wait, right before sending: another response may have started a pause
+  while (owner === generation && Date.now() < Math.min(pausedUntil, deadline)) {
+    await sleepUntil(Math.min(pausedUntil, deadline));
+  }
+  // The client passes this error on without retrying it, so the call frees its slot
+  if (owner !== generation) throw new ApiKeyChangedError();
   const sentEpoch = pauseEpoch;
   let target = url;
   if (typeof url === 'string') {
@@ -165,12 +170,13 @@ export async function fetchWithSource(url: string | URL | Request, init?: Reques
     target = url + separator + SOURCE_PARAM;
   }
   const response = await timedFetch(target, init);
-  noteResponse(response, sentEpoch);
+  if (owner === generation) noteResponse(response, sentEpoch);
   return response;
 }
 
 let client: GlassnodeAPI | null = null;
 let clientKey: string | null = null;
+let clientGeneration = -1;
 
 /**
  * The client for this API key. The key goes in the `api_key` query parameter, not the X-Api-Key
@@ -180,17 +186,23 @@ let clientKey: string | null = null;
  * error messages.
  */
 export function getClient(apiKey: string): GlassnodeAPI {
-  if (client === null || clientKey !== apiKey) {
+  // A new generation gets a new client even for the same key (A, then B, then A again), since
+  // the client's requests carry the generation they belong to. Called from a cached() load,
+  // which runs only while its key's generation is current.
+  if (client === null || clientKey !== apiKey || clientGeneration !== generation) {
+    const owner = generation;
     client = new GlassnodeAPI({
       apiKey,
       apiKeyLocation: 'query',
       // Must be absolute: the dev proxy path is resolved against the page origin
       apiUrl: getApiUrl(),
-      fetch: fetchWithSource,
+      fetch: (url, init) => fetchWithSource(url, init, owner),
       maxRetries: clientSettings.maxRetries,
       retryDelay: clientSettings.retryDelay,
+      maxRetryDelay: clientSettings.maxRetryDelay,
     });
     clientKey = apiKey;
+    clientGeneration = owner;
   }
   return client;
 }
