@@ -21,10 +21,12 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
   seconds. The pause follows the API's `Retry-After` or `x-rate-limit-reset` when Excel
   lets the add-in read it; otherwise it starts at 7.5-15 s and doubles, up to 30 s. A
   waiting request keeps its place among the 6 that run at once. A cell can wait through
-  several pauses, so it outlasts a one-minute limit instead of failing after three attempts.
+  several pauses. Without timing from the API, that is long enough for a one-minute limit to
+  lift, where three attempts alone were not.
   It still gives up in the end: after 6 pauses in a row with no successful response, the
   pauses stop and cells show the 429 error after three quick attempts, as in 0.3.0, until a
-  request succeeds. Changing the API key ends the pause.
+  request succeeds. Changing the API key ends the pause. After each wait the add-in reads the
+  saved key again, so requests waiting or queued under a removed or replaced key are not sent.
 
 ### Security
 

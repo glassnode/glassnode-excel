@@ -1,12 +1,12 @@
 import {GlassnodeAbortError, GlassnodeAPI} from 'glassnode-api';
-import {getApiUrl} from './utils';
+import {getApiKey, getApiUrl} from './utils';
 
 /** Query parameter that tells the API this request comes from the add-in. */
 const SOURCE_PARAM = 'source=excel-add-in';
 
 /**
  * Client settings. Tests lower the delays; the add-in never changes these. `requestTimeout` is per
- * attempt (each retry gets its own), in ms.
+ * send (each retry, and each resend after a 429, gets its own), in ms.
  */
 export const clientSettings = {maxRetries: 2, retryDelay: 1000, requestTimeout: 30_000};
 
@@ -22,7 +22,7 @@ function timeoutError(): Error {
 }
 
 /**
- * fetch with a per-attempt time limit that also covers reading a successful response's body. The body is read here,
+ * fetch with a per-send time limit that also covers reading a successful response's body. The body is read here,
  * inside the limit, so a server that sends headers and then stalls ends as a TimeoutError: the
  * client reports a network error and retries it, instead of reading it as malformed JSON. A
  * malformed body still fails later, in json(), and isn't retried. Built on AbortController and
@@ -81,8 +81,8 @@ async function timedFetch(input: string | URL | Request, init?: RequestInit): Pr
  * before, until a request succeeds or the key changes. Tests lower the delays.
  *
  * A request that gets a 429 during a pause is sent again when the pause ends, up to `maxResends`
- * times per client attempt. The client's three attempts alone can end before a 60 s limit window
- * does. The bound stops one request that always gets a 429 from pausing the others forever.
+ * times per client attempt. Without server timing, the client's three attempts alone can end before
+ * a 60 s limit window does. The bound stops one request that always gets a 429 from pausing the others forever.
  */
 export const rateLimitSettings = {baseDelay: 15_000, maxDelay: 30_000, maxPauses: 6, maxResends: 2};
 
@@ -114,17 +114,36 @@ function pauseLength(headers: Headers | undefined): number {
   return Math.round(delay / 2 + (Math.random() * delay) / 2);
 }
 
-/** Resolves at `until`, or earlier when a key change ends the pause. */
-function sleepUntil(until: number): Promise<void> {
+/** Resolves at `until`, or earlier when a key change ends the pause or `signal` aborts. */
+function sleepUntil(until: number, signal?: AbortSignal | null): Promise<void> {
   return new Promise<void>(resolve => {
     const wake = () => {
       clearTimeout(timer);
       wakeups.delete(wake);
+      signal?.removeEventListener('abort', wake);
       resolve();
     };
     const timer = setTimeout(wake, Math.max(0, until - Date.now()));
     wakeups.add(wake);
+    signal?.addEventListener('abort', wake);
   });
+}
+
+/**
+ * Reads the saved key again after a wait. Saving or removing a key in the task pane doesn't reach
+ * the calls already waiting here, and a wait can last minutes. If the key is no longer the current
+ * one, this starts a new generation, so no call still waiting or queued sends the old key.
+ */
+async function refreshKey(owner: number): Promise<void> {
+  let saved: string | null;
+  try {
+    saved = await getApiKey();
+  } catch {
+    return; // Storage can't be read right now: that says nothing about the key
+  }
+  if (owner !== generation || currentKey === null || saved === currentKey) return;
+  if (saved) cachePrefixFor(saved);
+  else forgetApiKey();
 }
 
 function noteResponse(response: Response, sentEpoch: number): void {
@@ -167,8 +186,10 @@ export async function fetchWithSource(url: string | URL | Request, init?: Reques
   for (let resends = 0; ; resends += 1) {
     const deadline = Date.now() + rateLimitSettings.maxDelay;
     // Checked again after each wait, right before sending: another response may have started a pause
-    while (owner === generation && Date.now() < Math.min(pausedUntil, deadline)) {
-      await sleepUntil(Math.min(pausedUntil, deadline));
+    // An aborted request stops waiting; timedFetch then rejects it
+    while (owner === generation && !init?.signal?.aborted && Date.now() < Math.min(pausedUntil, deadline)) {
+      await sleepUntil(Math.min(pausedUntil, deadline), init?.signal);
+      await refreshKey(owner);
     }
     // The client passes this error on without retrying it, so the call frees its slot
     if (owner !== generation) throw new ApiKeyChangedError();

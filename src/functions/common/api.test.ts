@@ -613,6 +613,54 @@ describe('rate limit (429)', () => {
     expect(keysSent).toEqual(['key-a', 'key-b']);
   });
 
+  it.each([
+    ['removed', null, 'the API key changed'],
+    ['replaced', 'key-b', 'the API key changed'],
+  ])('sends nothing more with a key that was %s during a pause, with no other formula running', async (_label, saved, message) => {
+    replies = [{status: 429}];
+    // Six wait in the pause, four are queued behind them
+    const calls = Array.from({length: 10}, (_, i) => metric(i));
+    await jest.advanceTimersByTimeAsync(1_000);
+    const before = keysSent.length;
+
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue(saved);
+    await jest.advanceTimersByTimeAsync(60_000);
+
+    const cells = await Promise.all(calls);
+    expect(keysSent).toHaveLength(before);
+    expect(cells).toEqual(calls.map(() => [[expect.stringContaining(message)]]));
+  });
+
+  it('keeps waiting requests going when the saved key cannot be read after a pause', async () => {
+    replies = [{status: 429}, {status: 200}];
+    const call = metric();
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    (global as any).OfficeRuntime.storage.getItem.mockRejectedValue(new Error('storage'));
+    await jest.advanceTimersByTimeAsync(10_000);
+
+    expect(await call).toEqual([[7]]);
+  });
+
+  it('stops waiting when the request is aborted', async () => {
+    replies = [{status: 429}];
+    mock.fetch.mockImplementation((async (_url: string, init?: RequestInit) => {
+      if (init?.signal?.aborted) throw new Error('aborted');
+      sentAt.push(Date.now() - t0);
+      return reply(429);
+    }) as any);
+    const controller = new AbortController();
+    const settled = jest.fn();
+    fetchWithSource('/x?', {signal: controller.signal}).catch(settled);
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    controller.abort();
+    await jest.advanceTimersByTimeAsync(10);
+
+    expect(settled).toHaveBeenCalledTimes(1);
+    expect(sentAt).toEqual([0]);
+  });
+
   it('does not let a 429 to a request sent before the pause extend it', async () => {
     // The second request's 429 arrives 5 s later, during the pause the first one started
     let n = 0;
