@@ -477,14 +477,15 @@ describe('rate limit (429)', () => {
     expect(sentAt[1]).toBeLessThan(7_510);
   });
 
-  it('doubles the pause while 429s continue, and shows the error after three attempts', async () => {
+  it('doubles the pause while 429s continue, and shows the error once the pauses run out', async () => {
     replies = [{status: 429}];
     const call = metric();
 
-    await jest.advanceTimersByTimeAsync(60_000);
+    await jest.advanceTimersByTimeAsync(100_000);
 
     expect(await call).toEqual(RATE_LIMITED);
-    expect(sentAt).toHaveLength(3);
+    // The first send and one after each of the six pauses
+    expect(sentAt).toHaveLength(7);
     // 7.5 s, then 15 s (half of 30 s, the cap)
     expect(sentAt[1] - sentAt[0]).toBeGreaterThanOrEqual(7_500);
     expect(sentAt[2] - sentAt[1]).toBeGreaterThanOrEqual(15_000);
@@ -519,6 +520,53 @@ describe('rate limit (429)', () => {
     expect(await Promise.all(calls)).toEqual(Array.from({length: 8}, () => [[7]]));
     // One pause of 7.5 s, not six growing ones
     expect(sentAt.slice(6).every(at => at >= 7_500 && at < 7_510)).toBe(true);
+  });
+
+  // The pauses are at their shortest here (Math.random() = 0), so calls use up their attempts soonest
+  it.each([0, 20_000, 45_000])('fills 1,500 cells against a limit of 600 per 60 s, starting %i ms into a window', async offset => {
+    let currentWindow = -1;
+    let used = 0;
+    let refused = 0;
+    mock.fetch.mockImplementation((async () => {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      const window = Math.floor((Date.now() - t0 + offset) / 60_000);
+      if (window !== currentWindow) {
+        currentWindow = window;
+        used = 0;
+      }
+      used += 1;
+      if (used <= 600) return reply(200);
+      refused += 1;
+      return reply(429);
+    }) as any);
+    const calls = Array.from({length: 1_500}, (_, i) => metric(i));
+
+    await jest.advanceTimersByTimeAsync(300_000);
+
+    const cells = await Promise.all(calls);
+    expect(cells.filter(cell => String(cell[0][0]) !== '7')).toEqual([]);
+    expect(refused).toBeGreaterThan(0);
+  });
+
+  it('gives up on a request that always gets a 429 while others succeed', async () => {
+    let refused = 0;
+    mock.fetch.mockImplementation((async (url: string) => {
+      if (!url.includes('e=exbad')) return reply(200);
+      refused += 1;
+      return reply(429);
+    }) as any);
+    const bad = metric('bad');
+    const others: Array<Promise<unknown>> = [];
+    // A success after each pause resets the count of pauses in a row, so maxPauses never applies
+    for (let i = 0; i < 300; i += 1) {
+      others.push(metric(i));
+      await jest.advanceTimersByTimeAsync(1_000);
+    }
+
+    expect(await bad).toEqual(RATE_LIMITED);
+    // Three client attempts, each sent once and again after up to two pauses
+    expect(refused).toBe(9);
+    expect(await Promise.all(others)).toEqual(others.map(() => [[7]]));
   });
 
   it('starts the backoff again after a successful response', async () => {
@@ -630,7 +678,7 @@ describe('rate limit (429)', () => {
     (global as any).OfficeRuntime.storage.getItem.mockReturnValue('key-b');
     const call = metric(2);
 
-    await jest.advanceTimersByTimeAsync(60_000);
+    await jest.advanceTimersByTimeAsync(100_000);
 
     await old;
     expect(await call).toEqual(RATE_LIMITED);

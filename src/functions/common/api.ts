@@ -79,8 +79,12 @@ async function timedFetch(input: string | URL | Request, init?: RequestInit): Pr
  * with each pause in a row, up to `maxDelay`. After `maxPauses` pauses in a row with no successful
  * response the limit isn't lifting (for example a used-up quota): requests stop waiting and fail as
  * before, until a request succeeds or the key changes. Tests lower the delays.
+ *
+ * A request that gets a 429 during a pause is sent again when the pause ends, up to `maxResends`
+ * times per client attempt. The client's three attempts alone can end before a 60 s limit window
+ * does. The bound stops one request that always gets a 429 from pausing the others forever.
  */
-export const rateLimitSettings = {baseDelay: 15_000, maxDelay: 30_000, maxPauses: 6};
+export const rateLimitSettings = {baseDelay: 15_000, maxDelay: 30_000, maxPauses: 6, maxResends: 2};
 
 let pausedUntil = 0;
 /** Pauses in a row with no successful response in between. */
@@ -149,28 +153,32 @@ function resetRateLimit(): void {
  * redirect mode go to fetch as the client built them (with the key in the query, it sets none).
  * `fetch` is looked up on each call so a replaced global fetch is picked up.
  *
- * Each request first waits out a rate-limit pause, if one is running, for at most `maxDelay`.
+ * Each send first waits out a rate-limit pause, if one is running, for at most `maxDelay`.
  * `owner` is the key generation of the client that sends it: once the key has changed, the
  * request isn't sent (a retry would carry the old key) and its response doesn't touch the pause.
  */
 export async function fetchWithSource(url: string | URL | Request, init?: RequestInit, owner = generation): Promise<Response> {
-  const deadline = Date.now() + rateLimitSettings.maxDelay;
-  // Checked again after each wait, right before sending: another response may have started a pause
-  while (owner === generation && Date.now() < Math.min(pausedUntil, deadline)) {
-    await sleepUntil(Math.min(pausedUntil, deadline));
-  }
-  // The client passes this error on without retrying it, so the call frees its slot
-  if (owner !== generation) throw new ApiKeyChangedError();
-  const sentEpoch = pauseEpoch;
   let target = url;
   if (typeof url === 'string') {
     // The client builds `endpoint?query`, with an empty query when there are no parameters
     const separator = url.endsWith('?') ? '' : url.includes('?') ? '&' : '?';
     target = url + separator + SOURCE_PARAM;
   }
-  const response = await timedFetch(target, init);
-  if (owner === generation) noteResponse(response, sentEpoch);
-  return response.status === 429 ? withoutRetryAfter(response) : response;
+  for (let resends = 0; ; resends += 1) {
+    const deadline = Date.now() + rateLimitSettings.maxDelay;
+    // Checked again after each wait, right before sending: another response may have started a pause
+    while (owner === generation && Date.now() < Math.min(pausedUntil, deadline)) {
+      await sleepUntil(Math.min(pausedUntil, deadline));
+    }
+    // The client passes this error on without retrying it, so the call frees its slot
+    if (owner !== generation) throw new ApiKeyChangedError();
+    const sentEpoch = pauseEpoch;
+    const response = await timedFetch(target, init);
+    if (owner === generation) noteResponse(response, sentEpoch);
+    if (response.status !== 429) return response;
+    const pausing = owner === generation && Date.now() < pausedUntil;
+    if (!pausing || resends >= rateLimitSettings.maxResends) return withoutRetryAfter(response);
+  }
 }
 
 /**

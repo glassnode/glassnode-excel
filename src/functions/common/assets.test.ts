@@ -139,8 +139,8 @@ describe('ASSETS function', () => {
       const result = await ASSETS();
 
       expect(result).toEqual([['Error: 429 rate limit exceeded - too many requests to the Glassnode API']]);
-      // The client retries a 429 twice
-      expect(mock.history.get).toHaveLength(3);
+      // The first send and one after each of the six pauses
+      expect(mock.history.get).toHaveLength(7);
     });
 
     it('should handle network errors', async () => {
