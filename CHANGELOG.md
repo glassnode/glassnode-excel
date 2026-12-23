@@ -7,7 +7,7 @@ serves the build of that tag. Security fixes are listed under **Security**.
 A change to the hosts the add-in connects to, the data it sends, or what it reads from the
 workbook is announced here as an **Upcoming** entry at least 15 days before it is deployed.
 
-## Unreleased
+## 0.3.1 (2026-12-23)
 
 ### Changed
 
@@ -22,13 +22,13 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
   lets the add-in read it; otherwise it starts at 7.5-15 s and doubles, up to 30 s. A
   waiting request keeps its place among the 6 that run at once. A cell can wait through
   several pauses. Without timing from the API, that is long enough for a one-minute limit to
-  lift, where three attempts alone were not.
-  It still gives up in the end: after 6 pauses in a row with no successful response, the
-  pauses stop and cells show the 429 error after three quick attempts, as in 0.3.0, until a
-  request succeeds. Changing the API key ends the pause. Before sending,
-  the add-in reads the saved key again if it last did so over a second ago, so requests still
-  waiting or queued stop when the key is removed or replaced. If the key can't be read,
-  requests go on with the one they have.
+  lift, where three attempts alone were not. It still gives up in the end: after 6 pauses in
+  a row with no successful response, the pauses stop and cells show the 429 error after three
+  quick attempts, as in 0.3.0, until a request succeeds. Changing the API key ends the pause.
+- A removed or replaced API key stops requests that are still waiting or queued, without
+  another formula having to run: before sending, the add-in reads the saved key again if it
+  last did so over a second ago. If the key can't be read, requests go on with the one they
+  have.
 
 ### Security
 
