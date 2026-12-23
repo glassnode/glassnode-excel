@@ -130,20 +130,41 @@ function sleepUntil(until: number, signal?: AbortSignal | null): Promise<void> {
 }
 
 /**
- * Reads the saved key again after a wait. Saving or removing a key in the task pane doesn't reach
- * the calls already waiting here, and a wait can last minutes. If the key is no longer the current
- * one, this starts a new generation, so no call still waiting or queued sends the old key.
+ * Before a send, the saved key is read again if the last such read is older than `maxAge`. A read
+ * that takes longer than `timeout` is given up. In ms.
  */
-async function refreshKey(owner: number): Promise<void> {
-  let saved: string | null;
-  try {
-    saved = await getApiKey();
-  } catch {
-    return; // Storage can't be read right now: that says nothing about the key
-  }
-  if (owner !== generation || currentKey === null || saved === currentKey) return;
-  if (saved) cachePrefixFor(saved);
-  else forgetApiKey();
+const KEY_CHECK = {maxAge: 1_000, timeout: 2_000};
+
+let keyCheckedAt = -Infinity;
+/** The read in progress, shared by every request that needs one. */
+let keyCheck: Promise<void> | null = null;
+
+/**
+ * Reads the saved key again. Saving or removing a key in the task pane doesn't reach the calls
+ * already waiting, queued or retrying here, and those can take minutes. If the key is no longer the
+ * current one, this starts a new generation, so none of them sends the old key. If storage fails or
+ * doesn't answer in time, that says nothing about the key, and requests go on with the current one.
+ */
+function checkKey(): Promise<void> {
+  if (keyCheck) return keyCheck;
+  const startGeneration = generation;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => resolve(undefined), KEY_CHECK.timeout);
+  });
+  const check = (async () => {
+    // undefined: not known
+    const saved = await Promise.race([getApiKey().catch(() => undefined), timedOut]);
+    clearTimeout(timer);
+    if (keyCheck !== check) return; // resetApi() ran meanwhile
+    keyCheck = null;
+    keyCheckedAt = Date.now();
+    if (saved === undefined || startGeneration !== generation || currentKey === null || saved === currentKey) return;
+    if (saved) cachePrefixFor(saved);
+    else forgetApiKey();
+  })();
+  keyCheck = check;
+  return check;
 }
 
 function noteResponse(response: Response, sentEpoch: number): void {
@@ -185,11 +206,13 @@ export async function fetchWithSource(url: string | URL | Request, init?: Reques
   }
   for (let resends = 0; ; resends += 1) {
     const deadline = Date.now() + rateLimitSettings.maxDelay;
-    // Checked again after each wait, right before sending: another response may have started a pause
-    // An aborted request stops waiting; timedFetch then rejects it
-    while (owner === generation && !init?.signal?.aborted && Date.now() < Math.min(pausedUntil, deadline)) {
-      await sleepUntil(Math.min(pausedUntil, deadline), init?.signal);
-      await refreshKey(owner);
+    // Checked again after each wait, right before sending: another response may have started a
+    // pause, or the key may have changed. An aborted request stops waiting; timedFetch rejects it.
+    while (owner === generation && !init?.signal?.aborted) {
+      const until = Math.min(pausedUntil, deadline);
+      if (Date.now() < until) await sleepUntil(until, init?.signal);
+      else if (currentKey !== null && Date.now() - keyCheckedAt >= KEY_CHECK.maxAge) await checkKey();
+      else break;
     }
     // The client passes this error on without retrying it, so the call frees its slot
     if (owner !== generation) throw new ApiKeyChangedError();
@@ -391,5 +414,7 @@ export function resetApi(): void {
   clientKey = null;
   currentKey = null;
   generation = 0;
+  keyCheckedAt = -Infinity;
+  keyCheck = null;
   resetRateLimit();
 }

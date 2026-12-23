@@ -25,8 +25,10 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
   lift, where three attempts alone were not.
   It still gives up in the end: after 6 pauses in a row with no successful response, the
   pauses stop and cells show the 429 error after three quick attempts, as in 0.3.0, until a
-  request succeeds. Changing the API key ends the pause. After each wait the add-in reads the
-  saved key again, so requests waiting or queued under a removed or replaced key are not sent.
+  request succeeds. Changing the API key ends the pause. Before sending,
+  the add-in reads the saved key again if it last did so over a second ago, so requests still
+  waiting or queued stop when the key is removed or replaced. If the key can't be read,
+  requests go on with the one they have.
 
 ### Security
 

@@ -631,6 +631,52 @@ describe('rate limit (429)', () => {
     expect(cells).toEqual(calls.map(() => [[expect.stringContaining(message)]]));
   });
 
+  it('does not send queued calls with a removed key, with no pause and no other formula running', async () => {
+    mock.fetch.mockImplementation((async (url: string) => {
+      keysSent.push(new URL(url, 'http://localhost').searchParams.get('api_key') ?? '');
+      await new Promise(resolve => setTimeout(resolve, 5_000));
+      return reply(200);
+    }) as any);
+    const calls = Array.from({length: 10}, (_, i) => metric(i));
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(keysSent).toHaveLength(6);
+
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue(null);
+    await jest.advanceTimersByTimeAsync(20_000);
+
+    await Promise.all(calls);
+    expect(keysSent).toHaveLength(6);
+  });
+
+  it('drops a stale key that a slow storage read brought back', async () => {
+    mock.fetch.mockImplementation((async (url: string) => {
+      sentAt.push(Date.now() - t0);
+      keysSent.push(new URL(url, 'http://localhost').searchParams.get('api_key') ?? '');
+      return reply(429);
+    }) as any);
+    const getItem = (global as any).OfficeRuntime.storage.getItem;
+    // This formula reads key-a before the change, but gets it only after key-b is in use
+    getItem.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve('key-a'), 3_000)));
+    const stale = metric('stale');
+    getItem.mockReturnValue('key-b');
+    metric('new');
+    await jest.advanceTimersByTimeAsync(20_000);
+
+    expect(await stale).toEqual([[expect.stringContaining('the API key changed')]]);
+    expect(keysSent).not.toContain('key-a');
+  });
+
+  it('gives up on a storage read that never answers, so calls keep going', async () => {
+    replies = [{status: 429}, {status: 200}];
+    const call = metric();
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    (global as any).OfficeRuntime.storage.getItem.mockReturnValue(new Promise(() => {}));
+    await jest.advanceTimersByTimeAsync(7_500 + 2_100);
+
+    expect(await call).toEqual([[7]]);
+  });
+
   it('keeps waiting requests going when the saved key cannot be read after a pause', async () => {
     replies = [{status: 429}, {status: 200}];
     const call = metric();
