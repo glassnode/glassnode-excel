@@ -648,7 +648,8 @@ describe('rate limit (429)', () => {
     expect(keysSent).toHaveLength(6);
   });
 
-  it('drops a stale key that a slow storage read brought back', async () => {
+  // 500 ms: while the check that saw key-b is still recent; 3 s: after it
+  it.each([500, 3_000])('drops a stale key that a storage read of %i ms brought back', async delay => {
     mock.fetch.mockImplementation((async (url: string) => {
       sentAt.push(Date.now() - t0);
       keysSent.push(new URL(url, 'http://localhost').searchParams.get('api_key') ?? '');
@@ -656,7 +657,7 @@ describe('rate limit (429)', () => {
     }) as any);
     const getItem = (global as any).OfficeRuntime.storage.getItem;
     // This formula reads key-a before the change, but gets it only after key-b is in use
-    getItem.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve('key-a'), 3_000)));
+    getItem.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve('key-a'), delay)));
     const stale = metric('stale');
     getItem.mockReturnValue('key-b');
     metric('new');
@@ -664,6 +665,25 @@ describe('rate limit (429)', () => {
 
     expect(await stale).toEqual([[expect.stringContaining('the API key changed')]]);
     expect(keysSent).not.toContain('key-a');
+  });
+
+  it('counts the age of a key check from its start, so a slow read does not extend it', async () => {
+    mock.fetch.mockImplementation((async (url: string) => {
+      keysSent.push(new URL(url, 'http://localhost').searchParams.get('api_key') ?? '');
+      await new Promise(resolve => setTimeout(resolve, 500));
+      return reply(200);
+    }) as any);
+    const getItem = (global as any).OfficeRuntime.storage.getItem;
+    const calls = Array.from({length: 7}, (_, i) => metric(i));
+    // The formulas have read key-a; the check before the first send reads it slowly
+    getItem.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve('key-a'), 1_900)));
+    await jest.advanceTimersByTimeAsync(1_000);
+    getItem.mockReturnValue('key-b');
+    await jest.advanceTimersByTimeAsync(5_000);
+
+    expect(await calls[6]).toEqual([[expect.stringContaining('the API key changed')]]);
+    // The seventh was queued until 2.4 s: 0.5 s after the slow read ended, but 2.4 s after it began
+    expect(keysSent).toHaveLength(6);
   });
 
   it('gives up on a storage read that never answers, so calls keep going', async () => {

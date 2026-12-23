@@ -130,12 +130,14 @@ function sleepUntil(until: number, signal?: AbortSignal | null): Promise<void> {
 }
 
 /**
- * Before a send, the saved key is read again if the last such read is older than `maxAge`. A read
- * that takes longer than `timeout` is given up. In ms.
+ * Before a send, the saved key is read again if the last such read started more than `maxAge` ago or
+ * was for an earlier key. A read that takes longer than `timeout` is given up. In ms.
  */
 const KEY_CHECK = {maxAge: 1_000, timeout: 2_000};
 
+/** When the last finished read started, and the key generation it was for. */
 let keyCheckedAt = -Infinity;
+let keyCheckedGeneration = -1;
 /** The read in progress, shared by every request that needs one. */
 let keyCheck: Promise<void> | null = null;
 
@@ -148,6 +150,7 @@ let keyCheck: Promise<void> | null = null;
 function checkKey(): Promise<void> {
   if (keyCheck) return keyCheck;
   const startGeneration = generation;
+  const startedAt = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<undefined>(resolve => {
     timer = setTimeout(() => resolve(undefined), KEY_CHECK.timeout);
@@ -158,7 +161,8 @@ function checkKey(): Promise<void> {
     clearTimeout(timer);
     if (keyCheck !== check) return; // resetApi() ran meanwhile
     keyCheck = null;
-    keyCheckedAt = Date.now();
+    keyCheckedAt = startedAt;
+    keyCheckedGeneration = startGeneration;
     if (saved === undefined || startGeneration !== generation || currentKey === null || saved === currentKey) return;
     if (saved) cachePrefixFor(saved);
     else forgetApiKey();
@@ -208,11 +212,21 @@ export async function fetchWithSource(url: string | URL | Request, init?: Reques
     const deadline = Date.now() + rateLimitSettings.maxDelay;
     // Checked again after each wait, right before sending: another response may have started a
     // pause, or the key may have changed. An aborted request stops waiting; timedFetch rejects it.
+    // A read this request has just waited for counts even if it was slow, so this can't loop on
+    // slow storage; one that started under an earlier key doesn't count.
+    let justChecked = false;
     while (owner === generation && !init?.signal?.aborted) {
       const until = Math.min(pausedUntil, deadline);
-      if (Date.now() < until) await sleepUntil(until, init?.signal);
-      else if (currentKey !== null && Date.now() - keyCheckedAt >= KEY_CHECK.maxAge) await checkKey();
-      else break;
+      const checked = keyCheckedGeneration === owner && (justChecked || Date.now() - keyCheckedAt < KEY_CHECK.maxAge);
+      if (Date.now() < until) {
+        await sleepUntil(until, init?.signal);
+        justChecked = false;
+      } else if (currentKey !== null && !checked) {
+        await checkKey();
+        justChecked = true;
+      } else {
+        break;
+      }
     }
     // The client passes this error on without retrying it, so the call frees its slot
     if (owner !== generation) throw new ApiKeyChangedError();
@@ -415,6 +429,7 @@ export function resetApi(): void {
   currentKey = null;
   generation = 0;
   keyCheckedAt = -Infinity;
+  keyCheckedGeneration = -1;
   keyCheck = null;
   resetRateLimit();
 }
