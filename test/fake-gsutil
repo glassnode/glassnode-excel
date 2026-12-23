@@ -4,8 +4,10 @@
 # Each call is appended to $FAKE_GSUTIL_LOG. A cp or rm whose source or destination
 # ends with $FAKE_GSUTIL_FAIL_ON fails; a cp to a name ending with $FAKE_GSUTIL_DROP
 # reports success but stores nothing, and one to a name ending with $FAKE_GSUTIL_MISPLACE
-# stores it under <name>_misplaced instead; FAKE_GSUTIL_FAIL_LS=1 makes ls fail and
-# FAKE_GSUTIL_FAIL_SETMETA=1 makes setmeta fail.
+# stores it under <name>_misplaced instead; FAKE_GSUTIL_FAIL_LS=1 makes ls fail,
+# FAKE_GSUTIL_FAIL_LS=after-upload only once something was uploaded;
+# FAKE_GSUTIL_NO_MD5=1 leaves the MD5 lines out of ls, and FAKE_GSUTIL_FAIL_SETMETA=1 makes
+# setmeta fail.
 set -euo pipefail
 : "${FAKE_GCS_ROOT:?}" "${FAKE_GSUTIL_LOG:?}"
 
@@ -51,6 +53,9 @@ case "$cmd" in
     [ "$1" = "-L" ] || { echo "fake-gsutil: only ls -L is stubbed" >&2; exit 2; }
     url="$2"
     [ "${FAKE_GSUTIL_FAIL_LS:-}" = "1" ] && { echo "fake-gsutil: simulated ls failure" >&2; exit 1; }
+    if [ "${FAKE_GSUTIL_FAIL_LS:-}" = "after-upload" ] && grep -q 'cp dist/' "$FAKE_GSUTIL_LOG"; then
+      echo "fake-gsutil: simulated ls failure" >&2; exit 1
+    fi
     case "$url" in */\*\*) ;; *) echo "fake-gsutil: only ls -L <prefix>/** is stubbed" >&2; exit 2 ;; esac
     base="${url%\*\*}"
     dir="$(to_path "$base")"
@@ -60,7 +65,7 @@ case "$cmd" in
         printf '%s%s:\n' "$base" "$rel"
         printf '    Content-Length:         %s\n' "$(wc -c < "$dir/$rel" | tr -d ' ')"
         printf '    Hash (crc32c):          AAAAAA==\n'
-        printf '    Hash (md5):             %s\n' "$(openssl dgst -md5 -binary "$dir/$rel" | base64)"
+        [ "${FAKE_GSUTIL_NO_MD5:-}" = "1" ] || printf '    Hash (md5):             %s\n' "$(openssl dgst -md5 -binary "$dir/$rel" | base64)"
         n=$((n + 1))
       done < <(cd "$dir" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
     fi

@@ -137,7 +137,8 @@ No tag, no deploy: the CDN serves only a build of a `v<version>` tag on `main`.
    `CDN_BUCKET_PATH="gs://<bucket>/msexcel" ./deploy.sh`. The bucket path isn't in the
    repo; maintainers have it. The script refuses a build that isn't a clean tag build
    (`dist/version.json`) or misses a page, a script or a file the manifest refers to (it
-   doesn't parse the pages: step 4 tests them). It uploads the new build over the live one
+   doesn't parse the pages: step 4 tests them). It lists the folder first and stops with
+   nothing changed if it can't. Then it uploads the new build over the live one
    (assets and scripts, then the pages, then `manifest.xml` and `version.json`), checks
    after each step that every file arrived with the right content (MD5), and only then
    removes the files the new build no longer has, so the folder is never emptied. If an

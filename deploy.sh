@@ -6,12 +6,14 @@
 #   CDN_BUCKET_PATH="gs://<bucket>/msexcel" ./deploy.sh
 #
 # The new build is uploaded over the live one before any file that is no longer part of it
-# is removed, so a release doesn't empty the folder. Uploads go in three steps: assets and
+# is removed, so a release doesn't empty the folder. The folder is listed once before the
+# first upload, so a listing that fails or holds an odd name stops the script while the live
+# files are untouched. Uploads go in three steps: assets and
 # scripts, then the HTML pages and functions.json, then manifest.xml and version.json.
 # After each step the folder is listed and every uploaded object's MD5 must match the
 # local file before the next step, so a page is not published before what it loads.
-# If anything fails, the script stops before removing anything (the folder may then mix
-# old and new files: run it again). It only ever touches objects under CDN_BUCKET_PATH/.
+# If an upload or a check fails, the script stops before removing anything (the folder may
+# then mix old and new files: run it again). It only ever touches objects under CDN_BUCKET_PATH/.
 # One deploy at a time.
 # src/deploy.test.ts runs it against a stub gsutil and a local directory.
 set -euo pipefail
@@ -103,13 +105,22 @@ upload() {
   done < "$1"
 }
 
+# What a failed check below leaves behind; changes when the first upload starts.
+STATE="nothing was uploaded or removed"
+
 # Lists the objects under PREFIX into $WORK/remote.md5 as "name<TAB>md5" (md5 "-" if GCS
-# reports none), sorted. Stops on an object outside PREFIX or with an odd name.
+# reports none), sorted. Stops on an object outside PREFIX or with an odd name. An empty
+# folder is an error, except with "list_remote allow-empty".
 list_remote() {
   if ! gsutil ls -L "${PREFIX}**" > "$WORK/remote" 2> "$WORK/ls.err"; then
     # gsutil fails when nothing matches; after an upload that only happens on an error.
+    if [ "${1:-}" = "allow-empty" ] && [ ! -s "$WORK/remote" ] \
+      && grep -q 'matched no objects' "$WORK/ls.err"; then
+      : > "$WORK/remote.md5"
+      return 0
+    fi
     cat "$WORK/ls.err" >&2
-    echo "Could not list $BUCKET_PATH; nothing was removed." >&2
+    echo "Could not list $BUCKET_PATH; $STATE." >&2
     exit 1
   fi
   # A URL with a tab, space or other odd character stops the script here (awk exits 3).
@@ -117,19 +128,25 @@ list_remote() {
                          if (url !~ /^gs:\/\/[A-Za-z0-9._\/-]+$/) { print "Unexpected object name: " url > "/dev/stderr"; exit 3 }
                          next }
        /^[[:space:]]+Hash \(md5\):/ { md5 = $NF }
-       END { if (url != "") print url "\t" md5 }' "$WORK/remote" > "$WORK/remote.url"
+       END { if (url != "") print url "\t" md5 }' "$WORK/remote" > "$WORK/remote.url" \
+    || { echo "Could not read the listing of $BUCKET_PATH; $STATE." >&2; exit 1; }
+  # A listing without a single object or MD5 is in a format this script doesn't know.
+  if ! awk -F'\t' '$2 != "-" { ok = 1 } END { exit !ok }' "$WORK/remote.url"; then
+    echo "The listing of $BUCKET_PATH has no object with an MD5; $STATE." >&2
+    exit 1
+  fi
   : > "$WORK/remote.md5"
   local url md5 rel
   while IFS=$'\t' read -r url md5; do
     case "$url" in
       "$PREFIX"*) ;;
-      *) echo "Unexpected object outside $PREFIX: $url; nothing was removed." >&2; exit 1 ;;
+      *) echo "Unexpected object outside $PREFIX: $url; $STATE." >&2; exit 1 ;;
     esac
     rel="${url#"$PREFIX"}"
     # Leave folder placeholders ("name/") alone.
     case "$rel" in ''|*/) continue ;; esac
     if ! [[ "$rel" =~ $SAFE_NAME ]]; then
-      echo "Unexpected object name $url (wildcard or odd character); nothing was removed." >&2
+      echo "Unexpected object name $url (wildcard or odd character); $STATE." >&2
       echo "Remove or rename it by hand, then run the script again." >&2
       exit 1
     fi
@@ -139,7 +156,7 @@ list_remote() {
   cut -f1 "$WORK/remote.md5" | uniq -d > "$WORK/dupes"
   if [ -s "$WORK/dupes" ]; then
     cat "$WORK/dupes" >&2
-    echo "Object names listed twice; nothing was removed." >&2; exit 1
+    echo "Object names listed twice; $STATE." >&2; exit 1
   fi
 }
 
@@ -158,7 +175,12 @@ verify_uploaded() {
   fi
 }
 
+# Before changing anything: the folder can be listed, and every name in it is one the script
+# can handle.
+list_remote allow-empty
+
 # Step 1: Upload the new build over the current one, checking each step before the next
+STATE="nothing was removed"
 echo "Uploading contents of ./dist to $BUCKET_PATH..."
 upload "$WORK/assets"
 verify_uploaded "$WORK/assets"

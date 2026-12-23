@@ -169,11 +169,40 @@ describeUnix('deploy.sh', () => {
     siblingsUntouched();
   });
 
-  it('removes nothing when listing the folder fails', () => {
+  // The live folder is exactly as before and nothing was sent to it.
+  const expectUntouched = (r: {status: number | null; stderr: string}, before: Record<string, string>) => {
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('nothing was uploaded or removed');
+    expect(calls().every(l => l.startsWith('ls '))).toBe(true);
+    expect(live()).toEqual(Object.keys(before).sort());
+    for (const [rel, content] of Object.entries(before)) expect(liveFile(rel)).toBe(content);
+    siblingsUntouched();
+  };
+
+  it('lists the folder before the first upload', () => {
     deploy(BUILD_A);
-    const r = deploy(BUILD_B, {FAKE_GSUTIL_FAIL_LS: '1'});
+    expect(deploy(BUILD_B).status).toBe(0);
+    expect(calls()[0]).toBe(`ls -L ${DEST}/**`);
+  });
+
+  it.each([
+    ['fails', {FAKE_GSUTIL_FAIL_LS: '1'}],
+    ['has no MD5s', {FAKE_GSUTIL_NO_MD5: '1'}],
+  ])('changes nothing when the first listing %s', (_how, env) => {
+    deploy(BUILD_A);
+    expectUntouched(deploy(BUILD_B, env as Record<string, string>), BUILD_A);
+  });
+
+  it('does not take a failed listing for an empty folder', () => {
+    expectUntouched(deploy(BUILD_A, {FAKE_GSUTIL_FAIL_LS: '1'}), {});
+  });
+
+  it('removes nothing when listing the folder fails after an upload', () => {
+    deploy(BUILD_A);
+    const r = deploy(BUILD_B, {FAKE_GSUTIL_FAIL_LS: 'after-upload'});
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('nothing was removed');
+    expect(calls().some(l => l.includes('cp dist/'))).toBe(true);
     expect(live()).toContain('aaa111.css');
     expect(calls().some(l => l.includes('rm '))).toBe(false);
   });
@@ -252,15 +281,12 @@ describeUnix('deploy.sh', () => {
     expect(calls()).toEqual([]);
   });
 
-  it('removes nothing when the folder holds an object whose name has a tab', () => {
+  it.each(['taskpane.html\t', 'notes [old].txt', '**'])('changes nothing when the folder holds an object named %j', name => {
     deploy(BUILD_A);
-    fs.writeFileSync(path.join(gcs, 'test-bucket', 'msexcel', 'taskpane.html\t'), 'odd');
+    fs.writeFileSync(path.join(gcs, 'test-bucket', 'msexcel', name), 'odd');
     const r = deploy(BUILD_B);
-    expect(r.status).not.toBe(0);
     expect(r.stderr).toContain('Unexpected object name');
-    expect(liveFile('taskpane.html')).toBe(BUILD_A['taskpane.html']);
-    expect(live()).toContain('aaa111.css');
-    expect(calls().some(l => l.includes('rm '))).toBe(false);
+    expectUntouched(r, {...BUILD_A, [name]: 'odd'});
   });
 
   it.each([
@@ -313,16 +339,6 @@ describeUnix('deploy.sh', () => {
     // The pages weren't uploaded: the live page still refers to the CSS that is there.
     expect(liveFile('taskpane.html')).toBe(BUILD_A['taskpane.html']);
     expect(calls().some(l => l.includes('cp dist/taskpane.html'))).toBe(false);
-    expect(calls().some(l => l.includes('rm '))).toBe(false);
-  });
-
-  it('removes nothing when the folder holds an object with a wildcard in its name', () => {
-    deploy(BUILD_A);
-    fs.writeFileSync(path.join(gcs, 'test-bucket', 'msexcel', '**'), 'odd');
-    const r = deploy(BUILD_B);
-    expect(r.status).not.toBe(0);
-    expect(r.stderr).toContain('Unexpected object name');
-    expect(live()).toContain('aaa111.css');
     expect(calls().some(l => l.includes('rm '))).toBe(false);
   });
 });
