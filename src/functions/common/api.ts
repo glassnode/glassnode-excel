@@ -1,12 +1,12 @@
 import {GlassnodeAbortError, GlassnodeAPI} from 'glassnode-api';
-import {getApiUrl} from './utils';
+import {getApiKey, getApiUrl} from './utils';
 
 /** Query parameter that tells the API this request comes from the add-in. */
 const SOURCE_PARAM = 'source=excel-add-in';
 
 /**
  * Client settings. Tests lower the delays; the add-in never changes these. `requestTimeout` is per
- * attempt (each retry gets its own), in ms.
+ * send (each retry, and each resend after a 429, gets its own), in ms.
  */
 export const clientSettings = {maxRetries: 2, retryDelay: 1000, requestTimeout: 30_000};
 
@@ -22,7 +22,7 @@ function timeoutError(): Error {
 }
 
 /**
- * fetch with a per-attempt time limit that also covers reading a successful response's body. The body is read here,
+ * fetch with a per-send time limit that also covers reading a successful response's body. The body is read here,
  * inside the limit, so a server that sends headers and then stalls ends as a TimeoutError: the
  * client reports a network error and retries it, instead of reading it as malformed JSON. A
  * malformed body still fails later, in json(), and isn't retried. Built on AbortController and
@@ -79,8 +79,12 @@ async function timedFetch(input: string | URL | Request, init?: RequestInit): Pr
  * with each pause in a row, up to `maxDelay`. After `maxPauses` pauses in a row with no successful
  * response the limit isn't lifting (for example a used-up quota): requests stop waiting and fail as
  * before, until a request succeeds or the key changes. Tests lower the delays.
+ *
+ * A request that gets a 429 during a pause is sent again when the pause ends, up to `maxResends`
+ * times per client attempt. Without server timing, the client's three attempts alone can end before
+ * a 60 s limit window does. The bound stops one request that always gets a 429 from pausing the others forever.
  */
-export const rateLimitSettings = {baseDelay: 15_000, maxDelay: 30_000, maxPauses: 6};
+export const rateLimitSettings = {baseDelay: 15_000, maxDelay: 30_000, maxPauses: 6, maxResends: 2};
 
 let pausedUntil = 0;
 /** Pauses in a row with no successful response in between. */
@@ -110,17 +114,61 @@ function pauseLength(headers: Headers | undefined): number {
   return Math.round(delay / 2 + (Math.random() * delay) / 2);
 }
 
-/** Resolves at `until`, or earlier when a key change ends the pause. */
-function sleepUntil(until: number): Promise<void> {
+/** Resolves at `until`, or earlier when a key change ends the pause or `signal` aborts. */
+function sleepUntil(until: number, signal?: AbortSignal | null): Promise<void> {
   return new Promise<void>(resolve => {
     const wake = () => {
       clearTimeout(timer);
       wakeups.delete(wake);
+      signal?.removeEventListener('abort', wake);
       resolve();
     };
     const timer = setTimeout(wake, Math.max(0, until - Date.now()));
     wakeups.add(wake);
+    signal?.addEventListener('abort', wake);
   });
+}
+
+/**
+ * Before a send, the saved key is read again if the last such read started more than `maxAge` ago or
+ * was for an earlier key. A read that takes longer than `timeout` is given up. In ms.
+ */
+const KEY_CHECK = {maxAge: 1_000, timeout: 2_000};
+
+/** When the last finished read started, and the key generation it was for. */
+let keyCheckedAt = -Infinity;
+let keyCheckedGeneration = -1;
+/** The read in progress, shared by every request that needs one. */
+let keyCheck: Promise<void> | null = null;
+
+/**
+ * Reads the saved key again. Saving or removing a key in the task pane doesn't reach the calls
+ * already waiting, queued or retrying here, and those can take minutes. If the key is no longer the
+ * current one, this starts a new generation, so none of them sends the old key. If storage fails or
+ * doesn't answer in time, that says nothing about the key, and requests go on with the current one.
+ */
+function checkKey(): Promise<void> {
+  if (keyCheck) return keyCheck;
+  const startGeneration = generation;
+  const startedAt = Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => resolve(undefined), KEY_CHECK.timeout);
+  });
+  const check = (async () => {
+    // undefined: not known
+    const saved = await Promise.race([getApiKey().catch(() => undefined), timedOut]);
+    clearTimeout(timer);
+    if (keyCheck !== check) return; // resetApi() ran meanwhile
+    keyCheck = null;
+    keyCheckedAt = startedAt;
+    keyCheckedGeneration = startGeneration;
+    if (saved === undefined || startGeneration !== generation || currentKey === null || saved === currentKey) return;
+    if (saved) cachePrefixFor(saved);
+    else forgetApiKey();
+  })();
+  keyCheck = check;
+  return check;
 }
 
 function noteResponse(response: Response, sentEpoch: number): void {
@@ -149,28 +197,46 @@ function resetRateLimit(): void {
  * redirect mode go to fetch as the client built them (with the key in the query, it sets none).
  * `fetch` is looked up on each call so a replaced global fetch is picked up.
  *
- * Each request first waits out a rate-limit pause, if one is running, for at most `maxDelay`.
+ * Each send first waits out a rate-limit pause, if one is running, for at most `maxDelay`.
  * `owner` is the key generation of the client that sends it: once the key has changed, the
  * request isn't sent (a retry would carry the old key) and its response doesn't touch the pause.
  */
 export async function fetchWithSource(url: string | URL | Request, init?: RequestInit, owner = generation): Promise<Response> {
-  const deadline = Date.now() + rateLimitSettings.maxDelay;
-  // Checked again after each wait, right before sending: another response may have started a pause
-  while (owner === generation && Date.now() < Math.min(pausedUntil, deadline)) {
-    await sleepUntil(Math.min(pausedUntil, deadline));
-  }
-  // The client passes this error on without retrying it, so the call frees its slot
-  if (owner !== generation) throw new ApiKeyChangedError();
-  const sentEpoch = pauseEpoch;
   let target = url;
   if (typeof url === 'string') {
     // The client builds `endpoint?query`, with an empty query when there are no parameters
     const separator = url.endsWith('?') ? '' : url.includes('?') ? '&' : '?';
     target = url + separator + SOURCE_PARAM;
   }
-  const response = await timedFetch(target, init);
-  if (owner === generation) noteResponse(response, sentEpoch);
-  return response.status === 429 ? withoutRetryAfter(response) : response;
+  for (let resends = 0; ; resends += 1) {
+    const deadline = Date.now() + rateLimitSettings.maxDelay;
+    // Checked again after each wait, right before sending: another response may have started a
+    // pause, or the key may have changed. An aborted request stops waiting; timedFetch rejects it.
+    // A read this request has just waited for counts even if it was slow, so this can't loop on
+    // slow storage; one that started under an earlier key doesn't count.
+    let justChecked = false;
+    while (owner === generation && !init?.signal?.aborted) {
+      const until = Math.min(pausedUntil, deadline);
+      const checked = keyCheckedGeneration === owner && (justChecked || Date.now() - keyCheckedAt < KEY_CHECK.maxAge);
+      if (Date.now() < until) {
+        await sleepUntil(until, init?.signal);
+        justChecked = false;
+      } else if (currentKey !== null && !checked) {
+        await checkKey();
+        justChecked = true;
+      } else {
+        break;
+      }
+    }
+    // The client passes this error on without retrying it, so the call frees its slot
+    if (owner !== generation) throw new ApiKeyChangedError();
+    const sentEpoch = pauseEpoch;
+    const response = await timedFetch(target, init);
+    if (owner === generation) noteResponse(response, sentEpoch);
+    if (response.status !== 429) return response;
+    const pausing = owner === generation && Date.now() < pausedUntil;
+    if (!pausing || resends >= rateLimitSettings.maxResends) return withoutRetryAfter(response);
+  }
 }
 
 /**
@@ -362,5 +428,8 @@ export function resetApi(): void {
   clientKey = null;
   currentKey = null;
   generation = 0;
+  keyCheckedAt = -Infinity;
+  keyCheckedGeneration = -1;
+  keyCheck = null;
   resetRateLimit();
 }
