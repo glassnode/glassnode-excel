@@ -13,7 +13,8 @@ workbook is announced here as an **Upcoming** entry at least 15 days before it i
 
 - A release no longer empties the add-in's CDN folder: `deploy.sh` uploads the new build
   before it removes the files the build no longer has, removes nothing if an upload fails,
-  and refuses an incomplete build. It only touches files in the add-in's CDN folder.
+  and refuses an incomplete build. It lists the folder before the first upload, so a listing
+  problem stops it while the live files are untouched. It only touches files in the add-in's CDN folder.
   (Maintainers only; no change to the add-in.)
 - A 429 (rate limit) now pauses every request, not only the one that got it, so a workbook
   with many formulas waits out the limit instead of each cell giving up within a few
